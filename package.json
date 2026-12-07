@@ -1,0 +1,43 @@
+{
+  "name": "dsh-sambanks-session-manager",
+  "version": "1.0.5",
+  "private": true,
+  "type": "module",
+  "description": "Unified session management core for DSH: one log kernel, one read model, one capability layer, multiple surfaces (agent tools + settings GUI).",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "client/client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "ARCHITECTURE.md",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
+
+
+
+
+
+
+
