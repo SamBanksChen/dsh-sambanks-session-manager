@@ -1,6 +1,6 @@
 {
   "name": "dsh-sambanks-session-manager",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "description": "Unified session management core for DSH: one log kernel, one read model, one capability layer, multiple surfaces (agent tools + settings GUI).",
   "license": "MIT",
   "author": "Sambanks Chen",

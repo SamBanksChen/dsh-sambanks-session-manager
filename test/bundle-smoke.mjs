@@ -120,7 +120,7 @@ assert.ok(slotNames.includes('conversation.chat.turnTail'), 'registers the inter
 assert.ok(slotNames.filter((name) => name === 'contextMenu.icon').length === 2, 'registers both menu icons')
 assert.deepEqual(
   menus.map((menu) => menu.id).sort(),
-  ['session-manager.color', 'session-manager.delete', 'session-manager.folder'],
+  ['session-manager.color', 'session-manager.delete', 'session-manager.folder', 'session-manager.sync'],
 )
 assert.ok(effects.length >= 6, 'apply installs its effects')
 
@@ -138,5 +138,9 @@ const fallback = slots.find((entry) => entry.slot && entry.slot.name === 'conver
 assert.equal(typeof fallback.component, 'function')
 const fallbackElement = fallback.component({ sessionId: 'session-test', turn: { turn: 3 } })
 assert.ok(fallbackElement && fallbackElement.type === 'div')
+
+const syncHost = slots.find((entry) => entry.slot && entry.slot.id === 'session-manager.sync')
+assert.equal(typeof syncHost.component, 'function')
+assert.equal(syncHost.component({}), null, '同步弹窗宿主在未请求时渲染空')
 
 console.log('PASS  bundle: loader contract, apply registrations and first render of both surfaces')

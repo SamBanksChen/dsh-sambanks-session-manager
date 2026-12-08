@@ -19,7 +19,8 @@ Host 半不 `import` 任何 DSH 包，全部能力经 `ctx` 注入（`sessionQue
 | --- | --- | --- |
 | 会话日志 | `<DSH_HOME>/sessions/<project>/<sessionId>/session.v4.jsonl.zstd` | 读走 `sessionPersistence` / `sessionQuery`，写走 `sessionPersistence.create/append`；备份与导出按字节复制 |
 | 会话树与颜色 | `<DSH_HOME>/storages/session-manager.json` | 本模块自有存储，原子写 + Promise 链串行 |
-| 导出与备份 | `<工作区>/SessionsExport/<文件夹...>/<标题>.jsonl.zstd` | 直接写文件系统（`mkdir` + `writeFile`） |
+| 同步包 | `<工作区>/SessionsExport/<文件夹...>/<标题>-<id8>.jsonl.zstd` | 直接写文件系统（`mkdir` + `writeFile`），一个会话一份 |
+| 常规备份 | `<工作区>/SessionsExport/backup/` | 常规导出、删除前备份、幽灵清理备份；同步扫描跳过该目录 |
 
 ## 2. 分层
 
@@ -51,7 +52,7 @@ graph BT
 | `header.js` | `REQUIRED_FIELDS`、`OPTIONAL_FIELDS`、`RETIRED_FIELDS`、`validateHeader`、`normalizeHeader`、`rewriteHeader`、`isAbsolutePath` | 白名单校验，白名单外键与退役字段都判 corrupt |
 | `seed.js` | `checkDenseSeq`、`computeCut`、`computeSeed`、`checkSeededInvariant`、`checkLog` | seq 稠密性、继承切点、`isSeeded` 与标记一致性 |
 | `markers.js` | `MARKER_NAMESPACE`、`MARKER_TYPES`、`MARKER_SCHEMA_VERSION`、`createMarker`、`listMarkers`、`validateMarkerEnvelope` | 自有事件统一 `ignorable: true`，`data.schemaVersion` 固定 1 |
-| `paths.js` | `dshHome`、`workspaceFile`、`projcacheFile`、`sessionsRoot`、`exportDir`、`sanitizeTitle`、`shortId`、`exportFileName`、`formatStamp`、`samePath` | 全部路径由环境和入参拼出，不写死盘符 |
+| `paths.js` | `dshHome`、`workspaceFile`、`projcacheFile`、`sessionsRoot`、`exportDir`、`backupDir`、`sanitizeTitle`、`shortId`、`exportFileName`、`syncFileName`、`formatStamp`、`samePath` | 全部路径由环境和入参拼出，不写死盘符 |
 
 ### 3.1 日志布局
 
@@ -166,6 +167,7 @@ endReason, current, count, removedTurns, branchKind, deleted, onPath
 | `run` | 是 | `async (ctx, input, exec) => 可 JSON 序列化值`，唯一执行点 |
 | `guards` | 否 | 顺序执行，返回真值即失败（字符串作为错误 message） |
 | `meta` | 否 | 只取 `{destructive, needsConfirm}`，传给工具注册 |
+| `agentTool` | 否 | `false` 时只供 HTTP 面使用，不注册为 agent 工具（按文件选择的导入与同步） |
 | `outputSchema` | 否 | 工具输出 schema |
 
 `register` 逐项校验后 `Object.freeze`。两个表面共用同一个执行函数：
@@ -177,7 +179,7 @@ executeCapability(capability, ctx, args, exec)
 
 异常一律 `throw`，不设错误码。
 
-### 5.2 能力清单（19 条）
+### 5.2 能力清单（21 条，其中 18 条注册为 agent 工具）
 
 | id | 工具名 | 输入 | 输出要点 | 副作用 |
 | --- | --- | --- | --- | --- |
@@ -188,8 +190,10 @@ executeCapability(capability, ctx, args, exec)
 | `lifecycle.rename` | `rename` | `id`, `title` | `{id, title, via}` | 写用户标题 |
 | `lifecycle.archive` | `archive` | `id?`, `ids?`, `archived?` | `{archived, ids, failures}` | 改归档集合；无标题草稿拒归档 |
 | `lifecycle.delete` | `delete` | `ids`, `backup?`（默认 true） | `{requested, deleted[], failures[]}` | 备份 → 删目录/文件 → 卸载活会话 → 弃归档/工作区记账 → 清树节点 → 删投影缓存 → 事务记录 |
-| `backup.export` | `export` | `ids?`, `all?`, `include_archived?`, `archive?` | `{dirs, exportedCount, exported[], failures[]}` | 按字节写 `SessionsExport/`；`archive` 时顺带归档 |
-| `backup.import` | `import` | `path`, `workspace?`, `overwrite?` | `{target, importedCount, overwrittenCount, skippedCount, imported[], failures[]}` | 写日志、写树，`overwrite` 时先备份再删旧；子智能体会话不挂工作区 |
+| `backup.export` | `export` | `ids?`, `all?`, `include_archived?`, `archive?` | `{dirs, exportedCount, exported[], failures[]}` | 按字节写 `SessionsExport/backup/`；`archive` 时顺带归档 |
+| `backup.import` | `import` | `path`, `workspace?`, `overwrite?` | `{target, importedCount, overwrittenCount, imported[], failures[]}` | 写日志、写树，`overwrite` 时先备份再删旧；子智能体会话不挂工作区；**`agentTool:false`**，只给设置页选文件导入 |
+| `backup.sync-plan` | `sync-plan` | `workspaceId?`, `nodeId?`, `sessionId?` | `{scope, entries[], summary, packagesScanned}` | 无；**`agentTool:false`** |
+| `backup.sync-apply` | `sync-apply` | `workspaceId?`, `nodeId?`, `sessionId?` | `{scope, exported[], imported[], skipped[], failures[]}` | 写包 / 覆盖本地（先备份）；**`agentTool:false`** |
 | `backup.deepseek-scan` | `scan-deepseek` | `path`, `workspace?` | `{archive, conversations[]}` | 无（`workspace` 参数未被使用） |
 | `backup.deepseek-import` | `import-deepseek` | `path`, `workspace?`, `ids?` | `{archive, importedCount, imported[], failures[]}` | 新建会话 + 写树，一律新 id，不覆盖 |
 | `tree.get` | `tree` | `workspaceId` | `{workspaceId, tree, sessionIds, colors}` | 无 |
@@ -199,7 +203,7 @@ executeCapability(capability, ctx, args, exec)
 | `rewind.tree` | `turn-tree` | `id` | `buildTurnTree` 结果 | 无（家族 > 200 抛错） |
 | `maintenance.gc-report` | `gc` | `limit?` | `{knownCount, scannedCount, ghostCount, ghosts[]}` | 无 |
 | `maintenance.doctor` | `doctor` | — | `{checked, scanned, issueCount, issues[], treeIssues[], transactions[]}` | 无 |
-| `maintenance.gc-clean` | `gc-clean` | `ids`, `backup?` | `{cleaned[], failures[]}` | 备份到 `SessionsExport/` 后删目录、清投影缓存与树节点；非幽灵 id 直接拒绝 |
+| `maintenance.gc-clean` | `gc-clean` | `ids`, `backup?` | `{cleaned[], failures[]}` | 备份到 `SessionsExport/backup/` 后删目录、清投影缓存与树节点；非幽灵 id 直接拒绝 |
 
 `tree.mutate` 的 `op` 取值：`createFolder` / `rename` / `delete` / `move` / `moveMany` / `addSession` / `removeSession` / `color` / `view`。`view` 写侧栏视图偏好（`sort`、`showArchived`），与 `color` 一样不需要 `workspaceId`。
 
@@ -212,12 +216,26 @@ executeCapability(capability, ctx, args, exec)
 | `callerCwd(ctx, exec)` | `capabilities/shared.js` | `exec.agent.session.header.cwd` → `workingDirectory.defaultDirectory` → `process.cwd()` |
 | `jsonOutput(schema, renderLimit = 60000)` | `capabilities/shared.js` | 统一工具输出渲染，超限截断并追加「输出已截断」 |
 | `readTranscript(ctx, id)` | `capabilities/transcript.js` | 返回 `{buffer, bytes, source: 'file' \| 'memory', mtimeMs}`；文件不存在时用内存事件经 `encodeLog` 重新编码 |
+| `importSessionBuffer(ctx, options)` | `capabilities/import-core.js` | 把一份日志字节重放成会话（保留 id/谱系/isSeeded、重算 cut、可覆盖并保留树位置） |
+| `placeInWorkspace(ctx, workspace, id, folders, {keepNode})` | `capabilities/import-core.js` | 挂工作区 + 写树；`keepNode` 时已有树节点原样保留 |
+
+### 5.4 同步语义
+
+`backup.sync-plan` / `backup.sync-apply` 的输入是「工作区 + 文件夹节点」或「工作区 + 会话」，二选一。计划在 L2 内按以下规则构造：
+
+- **配对**：以包内 `header.id` 为准（不是文件名）。同一 id 有多个包时取 mtime 最新的一份；文件夹范围里「本地不存在的包」才作为「仅包」候选。
+- **一致判定**：内容指纹 = 事件数组 + 除 `cwd` 外的头字段（id / createdAt / isSeeded / delegationDepth / parentSession / origin / agentPreset）。导入会按目标工作区重写 `cwd`，所以不比原始字节。
+- **新旧判定**：内容不同时比较本地日志文件 mtime 与包文件 mtime；相等且内容不同记 `conflict`，按「保留本地并写包」处理。
+- **条目状态**：`same` / `local-newer` / `package-newer` / `local-only` / `package-only` / `conflict`。
+- **子智能体会话**：顶层会话的后代（`origin === 'subagent'`）随父会话一起比对与同步，包放父会话所在文件夹；条目里以 `children[]` 携带，不单独显示。
+- **执行**：`local-newer` / `local-only` / `conflict` → 写包（`<标题>-<id8>.jsonl.zstd`，并清掉同一 id 的旧包文件）；`package-newer` / `package-only` → 先备份旧日志到 `SessionsExport/backup/`，再删旧会话并用原 id 重建（`keepPlacement` 保留树位置）；`same` 跳过。运行中的会话会被删除管线拒绝并记入 `failures[]`。
+- **目录越界**：范围内的目录若解析到 `SessionsExport/backup/`（即树文件夹恰好叫 `backup`）直接报错，要求改名。
 
 ## 6. L3 表面层
 
 ### 6.1 装配
 
-`index.js` 导出 `name`、`inject = []`、`apply(ctx, config)`；工具前缀常量 `DEFAULT_TOOL_PREFIX = 'session_'`，`config.toolPrefix` 可覆盖。`apply` 按顺序：建注册表 → 合并 10 个能力工厂（19 条）→ 逐条注册 → `ctx.inject(['tools'], …)` 注册工具面、`ctx.inject(['webServer'], …)` 在 `webCtx.effect` 内注册路由。
+`index.js` 导出 `name`、`inject = []`、`apply(ctx, config)`；工具前缀常量 `DEFAULT_TOOL_PREFIX = 'session_'`，`config.toolPrefix` 可覆盖。`apply` 按顺序：建注册表 → 合并 11 个能力工厂（21 条）→ 逐条注册 → `ctx.inject(['tools'], …)` 注册工具面（跳过 `agentTool:false`）、`ctx.inject(['webServer'], …)` 在 `webCtx.effect` 内注册路由。
 
 ### 6.2 工具面
 
@@ -231,13 +249,14 @@ executeCapability(capability, ctx, args, exec)
 | --- | --- | --- |
 | GET / HEAD | `overview` | `read.overview` |
 | GET / HEAD | `preview` | `read.get`（`?id=&turn=&max_chars=`，`max_chars` 非正数落 1200） |
-| POST | `action` | 按 `body.action` 分派：`archive` / `unarchive` → `lifecycle.archive`；`delete`；`rename`；`import`；`rewind`；`doctor`；`gc-clean`；`deepseek-scan`；`deepseek-import`；`deepseek-cleanup` |
+| POST | `action` | 按 `body.action` 分派：`archive` / `unarchive` → `lifecycle.archive`；`delete`；`rename`；`rewind`；`doctor`；`gc-clean`；`deepseek-scan`；`deepseek-import`；`deepseek-cleanup` |
 | POST | `export` | `backup.export`（固定 `{ids, all: true}`） |
+| GET / HEAD | `sync-plan` | `backup.sync-plan`（`?workspaceId=&nodeId=&sessionId=`） |
+| POST | `sync-apply` | `backup.sync-apply`（body `{workspaceId, nodeId?, sessionId?}`） |
 | GET / HEAD / POST | `tree` | GET → `tree.get`（`?workspaceId=`）；POST → `tree.mutate`（body 原样） |
 | GET / HEAD | `turn-tree` | `rewind.tree`（`?id=`） |
 | GET / HEAD | `rewind-options` | `rewind.options`（`?id=&turn=&messageId=`） |
-| POST | `import-upload` | `backup.import`；原始字节，头 `x-session-manager-name` / `-workspace` / `-overwrite`，写入 `tmpdir()` 后删除 |
-| POST | `deepseek-upload` | `backup.deepseek-scan`；原始字节，强制 `.zip` 后缀落临时目录 |
+| POST | `import-upload` | `backup.import`；原始字节，头 `x-session-manager-name` / `-workspace` / `-overwrite`，写入 `tmpdir()` 后删除 || POST | `deepseek-upload` | `backup.deepseek-scan`；原始字节，强制 `.zip` 后缀落临时目录 |
 
 响应封装：
 
@@ -246,7 +265,7 @@ executeCapability(capability, ctx, args, exec)
 { "ok": false, "error": "<message>" }
 ```
 
-固定头 `content-type: application/json; charset=utf-8`、`cache-control: no-store`。状态码：403 信任检查失败（`x-session-manager: 1` + 回环 socket + 缺省或同源的 `sec-fetch-site` + host/origin 校验）；405 方法不符（只写 `allow` 头，无 body）；400 参数或能力异常（`preview` / `tree` / `turn-tree` / `rewind-options` / `action` 体非法），`import` / `doctor` / `deepseek-*` 属免 ids 白名单；500 其余异常。体积上限：JSON 体 64 KiB，上传 128 MiB，超限按 400 处理。
+固定头 `content-type: application/json; charset=utf-8`、`cache-control: no-store`。状态码：403 信任检查失败（`x-session-manager: 1` + 回环 socket + 缺省或同源的 `sec-fetch-site` + host/origin 校验）；405 方法不符（只写 `allow` 头，无 body）；400 参数或能力异常（`preview` / `tree` / `sync-plan` / `sync-apply` / `turn-tree` / `rewind-options` / `action` 体非法）；`doctor` / `deepseek-*` 属免 ids 白名单；500 其余异常。体积上限：JSON 体 64 KiB，上传 128 MiB，超限按 400 处理。
 
 ### 6.4 包契约
 
@@ -276,21 +295,22 @@ executeCapability(capability, ctx, args, exec)
 | --- | --- | --- | --- |
 | `settings.section` | `session-manager` | order 45 | `SessionManagerSection` |
 | `shell.overlay` | `session-manager.confirm` | — | `ConfirmDialogHost` |
+| `shell.overlay` | `session-manager.sync` | — | `SyncDialogHost` |
 | `sidebar.workspaces` | — | `priority: -1` | `TreeSidebar` |
 | `conversation.chat.assistant-actions` | `session-manager.rewind` | order 20（`inject` 加 `openSession`） | `RewindAction` |
 | `conversation.chat.turnTail` | `session-manager.rewind-fallback` | order 10（`inject` 加 `openSession`） | `RewindFallback` |
 | `conversation.input.dock` | `session-manager.rewind-draft` | order 100 | `RewindDraftHost` |
 | `contextMenu.icon` | `sm.color` / `sm.folder-add` | — | 颜色点、加文件夹图标 |
 
-`contextMenus.register` 三条：`session-manager.folder`（目标族 `session-manager.folder`，order 100，项：新建子文件夹 / 重命名 / 颜色… / 删除文件夹）、`session-manager.color`（目标 `session`，order 500）、`session-manager.delete`（目标 `session`，order 700，`afterContent`）。
+`contextMenus.register` 四条：`session-manager.folder`（目标族 `session-manager.folder`，order 100，项：新建子文件夹 / 重命名 / 同步… / 颜色… / 删除文件夹）、`session-manager.color`（目标 `session`，order 500）、`session-manager.sync`（目标 `session`，order 550）、`session-manager.delete`（目标 `session`，order 700，`afterContent`）。
 
 ### 7.2 模块
 
 | 文件 | 导出 | 职责 |
 | --- | --- | --- |
 | `client.js` | `name`、`inject`、`apply` | 注册 slot、菜单、样式 |
-| `api.js` | `API`、`call`、`loadOverview`、`act`、`doExport`、`loadTree`、`loadTurnTree`、`loadRewindOptions`、`editTree` | 所有 HTTP 调用，统一带 `x-session-manager: 1`，`ok !== true` 即抛错 |
-| `buses.js` | `colorBus`、`confirmBus`、`folderMenuBus`、`repairing`、`currentSessionRef`、`requestConfirm`、`requestInfo`、`FOLDER_TARGET` | 跨组件总线，单例挂 `globalThis['__dshSambanksSessionManagerBuses']`（热替换后新旧组件共用同一通道） |
+| `api.js` | `API`、`call`、`loadOverview`、`act`、`doExport`、`loadTree`、`loadTurnTree`、`loadRewindOptions`、`editTree`、`loadSyncPlan`、`applySync` | 所有 HTTP 调用，统一带 `x-session-manager: 1`，`ok !== true` 即抛错 |
+| `buses.js` | `colorBus`、`confirmBus`、`folderMenuBus`、`syncBus`、`repairing`、`currentSessionRef`、`requestConfirm`、`requestInfo`、`FOLDER_TARGET` | 跨组件总线，单例挂 `globalThis['__dshSambanksSessionManagerBuses']`（热替换后新旧组件共用同一通道） |
 | `host.js` | `hostRequire` | 只调宿主模块表 `require`，失败返回 `null` |
 | `react.js` | `React`、`h`、`ReactDOM` | React 取用与 `createPortal` |
 | `ui.js` | `UI`、`portalToBody`、图标集、`StateDot`、`HoverCard`、`MenuUi`、`TooltipUi`、`SessionIcon`、`COLOR_PALETTE`、`isHexColor`、`ColorDotIcon` | 原语包封装与 24 色预设 |
@@ -299,6 +319,7 @@ executeCapability(capability, ctx, args, exec)
 | `settings/Section.js` | `SessionManagerSection` | 设置页主体 |
 | `sidebar/TreeSidebar.js` | `TreeSidebar` | 侧栏树 |
 | `sidebar/ConfirmDialogHost.js` | `ConfirmDialogHost` | 全局确认弹窗宿主 |
+| `sync/SyncDialog.js` | `SyncDialogHost` | 同步计划 / 执行弹窗 |
 | `rewind/RewindTurnAction.js` | `RewindAction`、`RewindFallback`、`RewindDraftHost` | 回溯入口与草稿回填 |
 | `rewind/pending.js` | `queueRewindDraft`、`takeRewindDraft` | 分支 id → 待填草稿，TTL 10 分钟 |
 
@@ -321,6 +342,7 @@ executeCapability(capability, ctx, args, exec)
 | 归档/取消归档 | 行悬停按钮 | `act('archive' / 'unarchive')` |
 | 新建会话/文件夹 | 行悬停按钮、工作区菜单 | `props.startSession` / `editTree` `createFolder` |
 | 颜色 | 右键「颜色…」 | 文件夹写 `editTree` `color`（`node.color`），会话写 `colors` 表 |
+| 同步 | 右键「同步…」 | `syncBus.send(...)` → `SyncDialogHost`，读 `sync-plan` / 写 `sync-apply` |
 | 删除 | 右键、确认弹窗 | `act('delete')` / 文件夹 `tree-edit delete`；工作区走 `props.deleteWorkspace` |
 
 颜色是渲染层派生，不写额外状态。`rowPaint(color, archived)` 对归档行或非 `#rrggbb` 返回 `null`，否则给出 `smt-colored` 类与 `--smt-row-bg`：
@@ -334,7 +356,7 @@ executeCapability(capability, ctx, args, exec)
 
 ### 7.4 设置页
 
-`SessionManagerSection` 结构：统计行（会话 / 已归档 / 工作区）→ 常驻按钮行（全选 / 取消选择 / 全部导出 / 全部导入 / 导入 / 官网包导入）→ 工作区分组列表（`WorkspaceGroup`，含「已归档 N」可折叠子分组）→ 三个 portal 到 `body` 的浮层（导入、全部导入、官网包导入）→ 删除确认弹窗 → toast。10 s 轮询刷新。
+`SessionManagerSection` 结构：统计行（会话 / 已归档 / 工作区）→ 常驻按钮行（全选 / 取消选择 / 全部导出 / 导入 / 官网包导入）→ 工作区分组列表（`WorkspaceGroup`，含「已归档 N」可折叠子分组）→ 两个 portal 到 `body` 的浮层（选文件导入、官网包导入）→ 删除确认弹窗 → toast。10 s 轮询刷新。没有「全部导入」入口：批量读取整个 SessionsExport 太容易误操作，跨机器更新改用会话树右键「同步…」。
 
 会话行右键菜单项：归档 / 取消归档 / 导出 / 删除；删除弹窗带「删除前备份」复选（默认关）。多选支持复选框、全选、左键拖框（`Shift` 增选、`Ctrl/Cmd` 减选、空白处清除）。无标题草稿不显示，也不可在此归档/删除。
 
@@ -367,17 +389,18 @@ window.__ModuleLoader__.load({ id: '<package name>', factory: (require) => { /* 
 | I2 | 头行只允许白名单字段，退役字段不得出现 |
 | I3 | 自有事件必须 `ignorable: true`，并在 `session-manager/` 命名空间内 |
 | I4 | 种子 seq `0..n` 稠密；`isSeeded` 与 inherited 标记一致；cut 取最后一条 inherited 标记 |
-| I5 | 破坏性操作先备份原始日志字节 |
+| I5 | 破坏性操作先备份原始日志字节（删除、覆盖导入、同步覆盖都备份到 `SessionsExport/backup/`） |
 | I6 | 导入不破坏 seq 稠密性，宁可拒绝 |
 | I7 | 不猴补宿主服务，不 `import` DSH 包 |
 | I8 | 每个事实只有一个写入方：标题经 `sessionTitle` / `sessionController.rename`，归档经 `workspaceRegistry`，树归属只在本模块 storages |
+| I9 | 同步包按 `header.id` 唯一：一个会话在 `SessionsExport` 下只有一个包；导出时清掉同 id 的旧文件名，导入一律覆盖同 id 会话 |
 
 ## 9. 构建、测试与验证
 
 ```pwsh
 $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 & $node build.mjs     # 浏览器半 → client/client.js
-& $node --test        # 23 项 + 客户端 bundle 冒烟
+& $node --test        # 28 项（含客户端 bundle 冒烟）
 ```
 
 测试只保留两类，开发期测试（领域投影、轮次图、回溯 seed 组装、命名、可见性等）已移出，留档在 `.build/archive/tests-1.0.2/`：
@@ -389,6 +412,7 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 | 兼容性探查 | 客户端契约：`__ModuleLoader__` 装载、`apply` 的 slot/菜单注册、首屏渲染 | `test/bundle-smoke.mjs` |
 | 数据保证 | 会话树存储：节点原样搬运、防环、`index` 插入与重排、颜色校验、删文件夹不连坐 | `test/tree.test.mjs` |
 | 数据保证 | 删除管线：备份 → 删目录 → 摘工作区登记，运行中拒删 | `test/delete.test.mjs` |
+| 数据保证 | 同步：包命名、按 id 配对、hash/mtime 判新旧、覆盖前备份、导入后判一致、仅包导回 | `test/sync.test.mjs` |
 
 发布物打包：只装 `package.json`、`cordis.patch.yml`、`index.js`、`README.md`、`ARCHITECTURE.md`、`docs/`、`src/`、`client/client.js`，用 `tar -czf` 打成 tgz，经 `plugin_manager.install_bundle` 安装。
 
@@ -399,9 +423,9 @@ index.js                  装配：能力表 → 工具面 + HTTP 面
 cordis.patch.yml          bundle 插入声明
 src/kernel/               L0 编解码 / 头行 / 标记 / 种子-cut / 路径
 src/domain/               L1 索引 / 总览 / 轮次 / 轮次图 / 谱系 / 树 / 回溯规划 / 事务
-src/capabilities/         L2 注册表 + 19 条能力 + 共享工具
+src/capabilities/         L2 注册表 + 21 条能力 + 共享工具
 src/surfaces/             L3 tools.js + http.js
-client/src/               L4 源码（settings / sidebar / rewind / ui / api / buses / styles）
+client/src/               L4 源码（settings / sidebar / sync / rewind / ui / api / buses / styles）
 client/client.js          L4 打包产物（唯一发布文件）
 build.mjs                 esbuild 打包脚本
 docs/REWIND.md            回溯与分叉的接口与标记规范

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { buildIndex, workspaceFlags } from '../domain/index.js'
 import { readStore, removeSessionNodes, setTreeOf, treeOf, withTreeLock, writeStore } from '../domain/tree.js'
 import { readTransactions, recordTransaction } from '../domain/journal.js'
-import { exportDir, projcacheFile, sessionsRoot } from '../kernel/paths.js'
+import { backupDir, projcacheFile, sessionsRoot } from '../kernel/paths.js'
 import { parseLog } from '../kernel/codec.js'
 import { checkLog } from '../kernel/seed.js'
 import { callerCwd } from './shared.js'
@@ -195,7 +195,7 @@ export function maintenanceCapabilities() {
       id: 'maintenance.gc-clean',
       toolName: 'gc-clean',
       description:
-        '清理 DSH 查询不到的幽灵会话目录（默认先备份到 SessionsExport/）；同时清投影缓存、工作区记账与会话树节点。只接受显式 ids。',
+        '清理 DSH 查询不到的幽灵会话目录（默认先备份到 SessionsExport/backup/）；同时清投影缓存、工作区记账与会话树节点。只接受显式 ids。',
       parameters: {
         type: 'object',
         properties: {
@@ -222,7 +222,7 @@ export function maintenanceCapabilities() {
             const dir = dirs.get(id)
             let backupFile = null
             if (dir && dir.logPath && args.backup !== false) {
-              const outDir = exportDir(cwd)
+              const outDir = backupDir(cwd)
               await mkdir(outDir, { recursive: true })
               backupFile = join(outDir, `${id.replace(/^session-/, '').slice(0, 8)}-ghost.jsonl.zstd`)
               await copyFile(dir.logPath, backupFile)

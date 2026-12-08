@@ -16,10 +16,12 @@ import {
   folderMenuBus,
   requestConfirm,
   requestInfo,
+  syncBus,
 } from './buses.js'
 import { ConfirmDialogHost } from './sidebar/ConfirmDialogHost.js'
 import { TreeSidebar } from './sidebar/TreeSidebar.js'
 import { SessionManagerSection } from './settings/Section.js'
+import { SyncDialogHost } from './sync/SyncDialog.js'
 import { RewindAction, RewindDraftHost, RewindFallback } from './rewind/RewindTurnAction.js'
 
 /** Cordis plugin name. */
@@ -60,6 +62,16 @@ export function apply(ctx) {
         ConfirmDialogHost,
       ),
     'session-manager: confirm host',
+  )
+
+  // 同步弹窗宿主：右键菜单在 React 树外触发，必须常驻。
+  ctx.effect(
+    () =>
+      ctx.slots.register(
+        { name: 'shell.overlay', id: 'session-manager.sync', inject: () => ({}) },
+        SyncDialogHost,
+      ),
+    'session-manager: sync host',
   )
 
   // 回溯入口：排在原生助手操作行的分叉按钮之后、用量之前（顺序由 styles.css 调整）。
@@ -139,6 +151,11 @@ export function apply(ctx) {
           return [
             { id: 'new-folder', label: '新建子文件夹', icon: { key: 'sm.folder-add' }, run: runAction('newFolder') },
             { id: 'rename', label: '重命名', icon: { key: 'workspace.rename' }, run: runAction('rename') },
+            {
+              id: 'sync',
+              label: '同步…',
+              run: () => syncBus.send({ workspaceId: value.workspaceId, nodeId: value.nodeId, title: value.title }),
+            },
             { id: 'color', label: '颜色…', icon: { key: 'sm.color' }, run: runAction('color') },
             {
               id: 'delete',
@@ -171,6 +188,24 @@ export function apply(ctx) {
         ],
       }),
     'session-manager: session color menu',
+  )
+
+  // 会话菜单「同步…」：只同步这一个会话（含它的子智能体日志）。
+  ctx.effect(
+    () =>
+      ctx.contextMenus.register({
+        id: 'session-manager.sync',
+        target: 'session',
+        order: 550,
+        resolve: ({ sessionId, displayTitle }) => [
+          {
+            id: 'sync',
+            label: '同步…',
+            run: () => syncBus.send({ sessionId, title: displayTitle || sessionId }),
+          },
+        ],
+      }),
+    'session-manager: session sync menu',
   )
 
   // 删除会话排在归档之后（afterContent footer）。确认用 DSH 风格弹窗；

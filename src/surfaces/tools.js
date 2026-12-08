@@ -26,6 +26,8 @@ export function registerTools(scopedCtx, registry, options) {
   const prefix = options.prefix
 
   for (const capability of registry.list()) {
+    // 只给 GUI 用的能力（例如按文件选择的导入）不注册为 agent 工具。
+    if (capability.agentTool === false) continue
     const name = `${prefix}${capability.toolName}`
     if (taken(tools, name)) {
       scopedCtx.logger?.warn?.(`[session-manager] 工具名 ${name} 已被占用，跳过注册`)

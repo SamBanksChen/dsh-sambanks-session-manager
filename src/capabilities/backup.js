@@ -2,15 +2,16 @@
  * 备份能力（L2 backup）：导出会话原始日志。
  *
  * 导出 = 按字节复制持久化后端里的 `session.v4.jsonl.zstd`，不做任何格式转换，
- * 落到**该会话自己工作区**的 `SessionsExport/<会话树文件夹...>/<标题>.jsonl.zstd`
+ * 落到**该会话自己工作区**的 `SessionsExport/backup/<会话树文件夹...>/<标题>.jsonl.zstd`
  * （不是 DSH profile 目录）；重名时才补 id8 / 时间戳。
+ * 这里的备份只用于灾难恢复；跨机器同步走 `/api/session-manager/sync-*`。
  */
 
 import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { buildIndex, optionalService } from '../domain/index.js'
 import { folderPathOfSession, readStore, treeOf } from '../domain/tree.js'
-import { formatStamp, sanitizeTitle, shortId } from '../kernel/paths.js'
+import { backupDir, formatStamp, sanitizeTitle, shortId } from '../kernel/paths.js'
 import { callerCwd } from './shared.js'
 import { readTranscript } from './transcript.js'
 
@@ -42,7 +43,7 @@ export function backupCapabilities() {
       id: 'backup.export',
       toolName: 'export',
       description:
-        '按会话树路径导出原始日志到**该会话自己工作区**的 SessionsExport/<文件夹...>/<标题>.jsonl.zstd；文件不存在时从内存重编码。默认导出当前工作区全部会话，可用 ids 指定。',
+        '常规备份：按会话树路径导出原始日志到**该会话自己工作区**的 SessionsExport/backup/<文件夹...>/<标题>.jsonl.zstd；文件不存在时从内存重编码。默认导出当前工作区全部会话，可用 ids 指定。跨机器同步请用会话树右键「同步」。',
       parameters: {
         type: 'object',
         properties: {
@@ -82,7 +83,7 @@ export function backupCapabilities() {
             const tree = row.workspaceId ? treeOf(store, row.workspaceId) : { nodes: [] }
             const folders = folderPathOfSession(tree.nodes, row.id) || []
             const safeFolders = folders.map((title) => sanitizeTitle(title) || '未命名文件夹')
-            const dir = join(row.cwd || cwd, 'SessionsExport', ...safeFolders)
+            const dir = join(backupDir(row.cwd || cwd), ...safeFolders)
             await mkdir(dir, { recursive: true })
             const name = await uniqueExportName(dir, row.title, row.id)
             const target = join(dir, name)

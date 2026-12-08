@@ -42,6 +42,16 @@ export function exportDir(cwd) {
   return join(cwd, 'SessionsExport')
 }
 
+/**
+ * 常规备份目录：`SessionsExport/backup/`。
+ * 常规导出、删除前备份、幽灵清理备份都落这里；`SessionsExport/` 根层只放
+ * 同步包，避免备份文件被同步当成「包」再导回去。
+ * @param {string} cwd 工作区目录
+ */
+export function backupDir(cwd) {
+  return join(exportDir(cwd), 'backup')
+}
+
 /** 标题里 Windows 不允许的字符换成空格。 */
 export function sanitizeTitle(title) {
   return String(title || '')
@@ -58,7 +68,21 @@ export function shortId(id) {
 }
 
 /**
- * 导出文件名：`<标题>-<YYYYMMDD-HHmm>.jsonl.zstd`。
+ * 同步包文件名：`<标题>-<id8>.jsonl.zstd`（无标题时用 `子会话` / `id8` 兜底）。
+ * 名字对同一会话稳定，重导出直接覆盖同一个文件；id8 保证同文件夹里同标题的
+ * 多个会话不会互相覆盖。改名后名字会变，配对仍以包内 header.id 为准。
+ * @param {string} title 会话标题
+ * @param {string} id 会话 id
+ * @param {{ subagent?: boolean }} [options]
+ */
+export function syncFileName(title, id, options = {}) {
+  const short = shortId(id)
+  const base = sanitizeTitle(title) || (options.subagent === true ? '子会话' : short)
+  return base === short ? `${short}.jsonl.zstd` : `${base}-${short}.jsonl.zstd`
+}
+
+/**
+ * 导出的备份文件名：`<标题>-<YYYYMMDD-HHmm>.jsonl.zstd`。
  * @param {string} title 会话标题
  * @param {string} id 会话 id（标题为空时用它兜底）
  * @param {number} [stampAt] 时间（毫秒），一般传最后使用时间

@@ -35,8 +35,12 @@ export function makeBus() {
 const SHARED_BUS_KEY = '__dshSambanksSessionManagerBuses'
 const sharedBuses = (() => {
   const existing = globalThis[SHARED_BUS_KEY]
-  if (existing && existing.color && existing.confirm && existing.folder) return existing
-  const created = { color: makeBus(), confirm: makeBus(), folder: { run: null } }
+  const created =
+    existing && existing.color && existing.confirm && existing.folder
+      ? existing
+      : { color: makeBus(), confirm: makeBus(), folder: { run: null } }
+  // 热替换时旧单例可能还没有 sync 通道，补一条而不是整份重建。
+  if (!created.sync) created.sync = makeBus()
   globalThis[SHARED_BUS_KEY] = created
   return created
 })()
@@ -44,6 +48,7 @@ const sharedBuses = (() => {
 export const colorBus = sharedBuses.color
 export const confirmBus = sharedBuses.confirm
 export const folderMenuBus = sharedBuses.folder
+export const syncBus = sharedBuses.sync
 
 /** 正在修复的「跨工作区残节点」，避免重复写。 */
 export const repairing = new Set()

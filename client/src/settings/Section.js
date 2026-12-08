@@ -21,7 +21,6 @@ export function SessionManagerSection() {
   const [pendingDelete, setPendingDelete] = React.useState(null)
   const [backupOnDelete, setBackupOnDelete] = React.useState(false)
   const [importFiles, setImportFiles] = React.useState(null)
-  const [importAllOpen, setImportAllOpen] = React.useState(false)
   const [overwriteImport, setOverwriteImport] = React.useState(false)
   const [importWorkspace, setImportWorkspace] = React.useState('')
   const [deepseekScan, setDeepseekScan] = React.useState(null)
@@ -188,7 +187,6 @@ export function SessionManagerSection() {
   const deepseekInputRef = React.useRef(null)
   const pickImport = () => {
     setPendingDelete(null)
-    setImportAllOpen(false)
     setOverwriteImport(false)
     if (importInputRef.current) importInputRef.current.click()
   }
@@ -197,7 +195,6 @@ export function SessionManagerSection() {
     event.target.value = ''
     if (picked.length === 0) return
     setPendingDelete(null)
-    setImportAllOpen(false)
     setOverwriteImport(false)
     setImportFiles(picked)
   }
@@ -256,62 +253,9 @@ export function SessionManagerSection() {
     }
   }
 
-  const openImportAll = () => {
-    const targets = groups.filter((group) => typeof group.path === 'string' && group.path.length > 0)
-    if (targets.length === 0) {
-      setNotice({ failed: true, text: '没有可导入的工作区' })
-      return
-    }
-    setPendingDelete(null)
-    setImportFiles(null)
-    setOverwriteImport(false)
-    setImportAllOpen(true)
-  }
-
-  const runImportAll = async () => {
-    const targets = groups.filter((group) => typeof group.path === 'string' && group.path.length > 0)
-    if (targets.length === 0) {
-      setNotice({ failed: true, text: '没有可导入的工作区' })
-      return
-    }
-    setBusy(true)
-    setNotice(null)
-    let imported = 0
-    let overwritten = 0
-    const failures = []
-    try {
-      for (const group of targets) {
-        try {
-          const base = group.path.replace(/[\\/]+$/, '')
-          const result = await act('import', [], {
-            path: `${base}/SessionsExport`,
-            workspace: group.path,
-            overwrite: overwriteImport,
-          })
-          imported += Number(result && result.importedCount) || 0
-          overwritten += Number(result && result.overwrittenCount) || 0
-          if (result && Array.isArray(result.failures)) {
-            for (const failure of result.failures) failures.push({ file: failure.file, reason: failure.reason })
-          }
-        } catch (error) {
-          failures.push({ file: group.path, reason: error.message })
-        }
-      }
-      setNotice({
-        failed: imported === 0 && failures.length > 0,
-        text: `全部导入：${imported} 个会话${overwritten > 0 ? `（覆盖 ${overwritten} 个）` : ''}${failures.length > 0 ? `；${failures.length} 个失败：${failures[0].reason}` : ''}`,
-      })
-      setImportAllOpen(false)
-      refresh()
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const pickDeepseek = () => {
     setPendingDelete(null)
     setImportFiles(null)
-    setImportAllOpen(false)
     setNotice(null)
     if (deepseekInputRef.current) deepseekInputRef.current.click()
   }
@@ -506,7 +450,6 @@ export function SessionManagerSection() {
         : null,
       h('span', { className: 'sm-spacer' }),
       h('button', { className: 'sm-btn', type: 'button', disabled: busy || allIds.length === 0, onClick: () => runExport(allIds) }, '全部导出'),
-      h('button', { className: 'sm-btn', type: 'button', disabled: busy, onClick: openImportAll }, '全部导入'),
       h('button', { className: 'sm-btn', type: 'button', disabled: busy, onClick: pickImport }, '导入'),
       h('button', { className: 'sm-btn', type: 'button', disabled: busy, onClick: pickDeepseek }, '官网包导入'),
     ),
@@ -582,34 +525,6 @@ export function SessionManagerSection() {
             { className: 'sm-import-actions' },
             h('button', { className: 'sm-btn', type: 'button', disabled: busy, onClick: runImport }, '确认导入'),
             h('button', { className: 'sm-btn', type: 'button', 'data-kind': 'ghost', disabled: busy, onClick: () => setImportFiles(null) }, '取消'),
-          ),
-        ))
-      : null,
-    importAllOpen
-      ? portalToBody(h(
-          'div',
-          { className: 'sm-import-panel' },
-          h('div', { className: 'sm-import-title' }, '全部导入'),
-          h(
-            'div',
-            { className: 'sm-import-list' },
-            '扫描每个工作区下的 SessionsExport/，把里面的导出文件导入到对应工作区。',
-          ),
-          h(
-            'label',
-            { className: 'sm-import-check' },
-            h('input', {
-              type: 'checkbox',
-              checked: overwriteImport,
-              onChange: (event) => setOverwriteImport(event.target.checked),
-            }),
-            '覆盖同 id 的已有会话（先备份原会话再替换；不勾选则新建副本）',
-          ),
-          h(
-            'div',
-            { className: 'sm-import-actions' },
-            h('button', { className: 'sm-btn', type: 'button', disabled: busy, onClick: runImportAll }, '确认导入'),
-            h('button', { className: 'sm-btn', type: 'button', 'data-kind': 'ghost', disabled: busy, onClick: () => setImportAllOpen(false) }, '取消'),
           ),
         ))
       : null,
@@ -692,7 +607,7 @@ export function SessionManagerSection() {
                 checked: backupOnDelete,
                 onChange: () => setBackupOnDelete(!backupOnDelete),
               }),
-              '删除前备份到 SessionsExport/',
+              '删除前备份到 SessionsExport/backup/',
             ),
             h(
               'div',
@@ -736,7 +651,6 @@ export function SessionManagerSection() {
             if (ids.length === 0) return
             if (id === 'delete') {
               setImportFiles(null)
-              setImportAllOpen(false)
               setPendingDelete(ids)
               return
             }

@@ -8,6 +8,8 @@ export const API = {
   rewindOptions: '/api/session-manager/rewind-options',
   importUpload: '/api/session-manager/import-upload',
   deepseekUpload: '/api/session-manager/deepseek-upload',
+  syncPlan: '/api/session-manager/sync-plan',
+  syncApply: '/api/session-manager/sync-apply',
 }
 
 /** Same-origin marker required by the host routes. */
@@ -56,3 +58,24 @@ export const loadRewindOptions = (id, turn, messageId) =>
 
 export const editTree = (body) =>
   call(API.tree, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+
+/** 同步计划：{workspaceId, nodeId?, sessionId?} → 逐项状态与两侧时间。 */
+export const loadSyncPlan = (target) => {
+  const params = new URLSearchParams()
+  if (target.workspaceId) params.set('workspaceId', target.workspaceId)
+  if (target.nodeId) params.set('nodeId', target.nodeId)
+  if (target.sessionId) params.set('sessionId', target.sessionId)
+  return call(`${API.syncPlan}?${params.toString()}`)
+}
+
+/** 执行同步：服务端重新算一遍计划再写。 */
+export const applySync = (target) =>
+  call(API.syncApply, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      workspaceId: target.workspaceId || '',
+      nodeId: target.nodeId || '',
+      sessionId: target.sessionId || '',
+    }),
+  })

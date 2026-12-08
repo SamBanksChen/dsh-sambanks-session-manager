@@ -18,6 +18,7 @@ import { deleteCapabilities } from './src/capabilities/delete.js'
 import { backupCapabilities } from './src/capabilities/backup.js'
 import { importCapabilities } from './src/capabilities/import.js'
 import { deepseekCapabilities } from './src/capabilities/deepseek.js'
+import { syncCapabilities } from './src/capabilities/sync.js'
 import { maintenanceCapabilities } from './src/capabilities/maintenance.js'
 import { treeCapabilities } from './src/capabilities/tree.js'
 import { rewindCapabilities } from './src/capabilities/rewind.js'
@@ -47,6 +48,7 @@ export function apply(ctx, config = {}) {
     ...backupCapabilities(),
     ...importCapabilities(),
     ...deepseekCapabilities(),
+    ...syncCapabilities(),
     ...maintenanceCapabilities(),
     ...treeCapabilities(),
     ...rewindCapabilities(),

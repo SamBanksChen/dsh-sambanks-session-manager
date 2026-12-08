@@ -23,6 +23,8 @@ const PATH_TURN_TREE = '/api/session-manager/turn-tree'
 const PATH_REWIND_OPTIONS = '/api/session-manager/rewind-options'
 const PATH_IMPORT = '/api/session-manager/import-upload'
 const PATH_DEEPSEEK_UPLOAD = '/api/session-manager/deepseek-upload'
+const PATH_SYNC_PLAN = '/api/session-manager/sync-plan'
+const PATH_SYNC_APPLY = '/api/session-manager/sync-apply'
 const MAX_BODY = 64 * 1024
 const MAX_UPLOAD = 128 * 1024 * 1024
 const DEEPSEEK_TEMP_ROOT = join(tmpdir(), 'session-manager-deepseek')
@@ -47,6 +49,8 @@ export function registerRoutes(webCtx, registry) {
     server.register({ kind: 'exact', path: PATH_REWIND_OPTIONS, handler: handleRewindOptions(webCtx, registry) }),
     server.register({ kind: 'exact', path: PATH_IMPORT, handler: handleImportUpload(webCtx, registry) }),
     server.register({ kind: 'exact', path: PATH_DEEPSEEK_UPLOAD, handler: handleDeepseekUpload(webCtx, registry) }),
+    server.register({ kind: 'exact', path: PATH_SYNC_PLAN, handler: handleSyncPlan(webCtx, registry) }),
+    server.register({ kind: 'exact', path: PATH_SYNC_APPLY, handler: handleSyncApply(webCtx, registry) }),
   ]
   return () => {
     for (const dispose of disposers) {
@@ -104,7 +108,6 @@ function handleAction(webCtx, registry) {
     if (!body) return sendJson(response, 400, { ok: false, error: '请求体必须是 JSON 对象' })
     const ids = Array.isArray(body.ids) ? body.ids.map((value) => String(value)).filter(Boolean) : []
     const idless =
-      body.action === 'import' ||
       body.action === 'doctor' ||
       body.action === 'deepseek-scan' ||
       body.action === 'deepseek-import' ||
@@ -154,14 +157,6 @@ function handleAction(webCtx, registry) {
         const data = await executeCapability(registry.get('maintenance.gc-clean'), webCtx, {
           ids,
           backup: body.backup !== false,
-        })
-        return sendJson(response, 200, { ok: true, data })
-      }
-      if (body.action === 'import') {
-        const data = await executeCapability(registry.get('backup.import'), webCtx, {
-          path: body.path,
-          workspace: body.workspace,
-          overwrite: body.overwrite === true,
         })
         return sendJson(response, 200, { ok: true, data })
       }
@@ -351,6 +346,45 @@ function handleDeepseekUpload(webCtx, registry) {
       return sendJson(response, 200, { ok: true, data: { ...data, path: file, name } })
     } catch (error) {
       await rm(dir, { recursive: true, force: true }).catch(() => {})
+      return sendJson(response, 500, { ok: false, error: messageOf(error) })
+    }
+  }
+}
+
+/** GET 同步计划：?workspaceId=&nodeId=&sessionId= */
+function handleSyncPlan(webCtx, registry) {
+  return async (request, response) => {
+    if (!trusted(request)) return deny(response)
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(response, 'GET')
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    try {
+      const data = await executeCapability(registry.get('backup.sync-plan'), webCtx, {
+        workspaceId: url.searchParams.get('workspaceId') ?? '',
+        nodeId: url.searchParams.get('nodeId') ?? '',
+        sessionId: url.searchParams.get('sessionId') ?? '',
+      })
+      return sendJson(response, 200, { ok: true, data })
+    } catch (error) {
+      return sendJson(response, 400, { ok: false, error: messageOf(error) })
+    }
+  }
+}
+
+/** POST 执行同步：{workspaceId, nodeId?, sessionId?} */
+function handleSyncApply(webCtx, registry) {
+  return async (request, response) => {
+    if (!trusted(request)) return deny(response)
+    if (request.method !== 'POST') return methodNotAllowed(response, 'POST')
+    const body = await readJsonBody(request)
+    if (!body) return sendJson(response, 400, { ok: false, error: '请求体必须是 JSON 对象' })
+    try {
+      const data = await executeCapability(registry.get('backup.sync-apply'), webCtx, {
+        workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : '',
+        nodeId: typeof body.nodeId === 'string' ? body.nodeId : '',
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+      })
+      return sendJson(response, 200, { ok: true, data })
+    } catch (error) {
       return sendJson(response, 500, { ok: false, error: messageOf(error) })
     }
   }

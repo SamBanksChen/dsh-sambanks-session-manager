@@ -18,7 +18,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { optionalService, requireService } from '../domain/index.js'
 import { readStore, removeSessionNodes, setTreeOf, treeOf, withTreeLock, writeStore } from '../domain/tree.js'
 import { recordTransaction } from '../domain/journal.js'
-import { exportDir, exportFileName, projcacheFile } from '../kernel/paths.js'
+import { backupDir, exportFileName, projcacheFile } from '../kernel/paths.js'
 import { readTranscript } from './transcript.js'
 
 /** 会话日志文件名形态。 */
@@ -202,7 +202,7 @@ export async function deleteSession(ctx, id, options = {}) {
     try {
       const transcript = await readTranscript(ctx, id)
       if (transcript) {
-        const dir = exportDir(cwd)
+        const dir = backupDir(cwd)
         await mkdir(dir, { recursive: true })
         const name = exportFileName(options.title || '', id, options.createdAt)
         let target = join(dir, name)
@@ -352,7 +352,7 @@ export function deleteCapabilities() {
       id: 'lifecycle.delete',
       toolName: 'delete',
       description:
-        '删除会话（默认先备份原始日志到 SessionsExport/）；子代理会话随上级一起删除。运行中的会话拒绝删除。ids 支持多个。',
+        '删除会话（默认先备份原始日志到 SessionsExport/backup/）；子代理会话随上级一起删除。运行中的会话拒绝删除。ids 支持多个。',
       parameters: {
         type: 'object',
         properties: {
