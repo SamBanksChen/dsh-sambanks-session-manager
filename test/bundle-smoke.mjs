@@ -117,7 +117,7 @@ assert.ok(slotNames.includes('shell.overlay'), 'registers the confirm host')
 assert.ok(slotNames.includes('sidebar.workspaces'), 'registers the sidebar tree')
 assert.ok(slotNames.includes('conversation.chat.assistant-actions'), 'registers the primary rewind action')
 assert.ok(slotNames.includes('conversation.chat.turnTail'), 'registers the interrupted-turn rewind fallback')
-assert.ok(slotNames.filter((name) => name === 'contextMenu.icon').length === 2, 'registers both menu icons')
+assert.equal(slotNames.filter((name) => name === 'contextMenu.icon').length, 3, 'registers all three menu icons')
 assert.deepEqual(
   menus.map((menu) => menu.id).sort(),
   ['session-manager.color', 'session-manager.delete', 'session-manager.folder', 'session-manager.sync'],

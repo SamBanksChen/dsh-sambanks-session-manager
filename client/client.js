@@ -138,6 +138,7 @@ var IconArchive = glyph("IconArchiveOutlineRegular");
 var IconUnarchive = glyph("IconUnarchiveOutlineRegular");
 var IconArchiveOff = glyph("IconArchiveOffOutlineRegular");
 var IconQueue = glyph("IconQueueOutlineRegular");
+var IconRefresh = glyph("IconRefreshOutlineRegular");
 var IconClock = glyph("IconClockOutlineRegular");
 var IconChevronsUpDown = glyph("IconChevronsUpDownOutlineRegular");
 var IconFolderAdd = glyph("IconProjectAddOutlineRegular");
@@ -2446,6 +2447,7 @@ function apply(ctx) {
   ctx.slots.inject("contextMenu.icon", function* () {
     yield ctx.slots.register({ name: "contextMenu.icon", key: "sm.color" }, ColorDotIcon);
     yield ctx.slots.register({ name: "contextMenu.icon", key: "sm.folder-add" }, IconFolderAdd);
+    yield ctx.slots.register({ name: "contextMenu.icon", key: "sm.sync" }, IconRefresh);
   });
   ctx.effect(
     () => ctx.contextMenus.register({
@@ -2462,6 +2464,7 @@ function apply(ctx) {
           {
             id: "sync",
             label: "同步…",
+            icon: { key: "sm.sync" },
             run: () => syncBus.send({ workspaceId: value.workspaceId, nodeId: value.nodeId, title: value.title })
           },
           { id: "color", label: "颜色…", icon: { key: "sm.color" }, run: runAction("color") },
@@ -2503,6 +2506,7 @@ function apply(ctx) {
         {
           id: "sync",
           label: "同步…",
+          icon: { key: "sm.sync" },
           run: () => syncBus.send({ sessionId, title: displayTitle || sessionId })
         }
       ]

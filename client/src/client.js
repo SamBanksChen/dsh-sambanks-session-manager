@@ -8,7 +8,7 @@
  */
 import styles from './styles.css'
 import { act } from './api.js'
-import { ColorDotIcon, IconFolderAdd } from './ui.js'
+import { ColorDotIcon, IconFolderAdd, IconRefresh } from './ui.js'
 import {
   FOLDER_TARGET,
   colorBus,
@@ -135,6 +135,7 @@ export function apply(ctx) {
   ctx.slots.inject('contextMenu.icon', function* () {
     yield ctx.slots.register({ name: 'contextMenu.icon', key: 'sm.color' }, ColorDotIcon)
     yield ctx.slots.register({ name: 'contextMenu.icon', key: 'sm.folder-add' }, IconFolderAdd)
+    yield ctx.slots.register({ name: 'contextMenu.icon', key: 'sm.sync' }, IconRefresh)
   })
 
   // 文件夹菜单：走 DSH 原生菜单弹窗，外观/键盘/聚焦和会话菜单完全一致。
@@ -154,6 +155,7 @@ export function apply(ctx) {
             {
               id: 'sync',
               label: '同步…',
+              icon: { key: 'sm.sync' },
               run: () => syncBus.send({ workspaceId: value.workspaceId, nodeId: value.nodeId, title: value.title }),
             },
             { id: 'color', label: '颜色…', icon: { key: 'sm.color' }, run: runAction('color') },
@@ -201,6 +203,7 @@ export function apply(ctx) {
           {
             id: 'sync',
             label: '同步…',
+            icon: { key: 'sm.sync' },
             run: () => syncBus.send({ sessionId, title: displayTitle || sessionId }),
           },
         ],

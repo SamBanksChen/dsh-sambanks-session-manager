@@ -4,7 +4,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 
 一套日志内核、一套读模型、一层能力，同时供 agent 工具与图形界面使用。架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，回溯语义见 [docs/REWIND.md](./docs/REWIND.md)。
 
-当前版本 `1.1.0`。以 [MIT 协议](./LICENSE) 开源。
+当前版本 `1.1.1`。以 [MIT 协议](./LICENSE) 开源。
 
 ## 功能
 
@@ -46,7 +46,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 ```pwsh
 # 在工作区根目录
 plugin_manager → install_bundle
-# target: <工作区>\modules\dsh-sambanks-session-manager-1.1.0.tgz
+# target: <工作区>\modules\dsh-sambanks-session-manager-1.1.1.tgz
 ```
 
 从源码安装（克隆本仓库后）：
