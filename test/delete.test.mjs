@@ -38,7 +38,7 @@ function fakeCtx({ cwd, logPath, headers, detached }) {
   return { get: (key) => services[key] }
 }
 
-test('删除：先备份、再删会话目录、并移出工作区登记', async () => {
+test('删除：删会话目录、移出工作区登记，不再留备份', async () => {
   const base = join(process.cwd(), '.build', 'tmp')
   await mkdir(base, { recursive: true })
   const root = await mkdtemp(join(base, 'session-manager-test-'))
@@ -62,10 +62,7 @@ test('删除：先备份、再删会话目录、并移出工作区登记', async
   assert.equal(result.failures.length, 0, JSON.stringify(result.failures))
   assert.equal(detached.includes(header.id), true, '应从工作区摘除')
   await assert.rejects(() => stat(sessionDir), '会话目录应被删除')
-
-  const backup = result.deleted[0].backupFile
-  assert.ok(backup && backup.includes('SessionsExport'), `备份路径不对：${backup}`)
-  assert.equal((await readFile(backup)).toString(), 'fake')
+  assert.equal(result.deleted[0].removedPackages.length, 0, '没有包时不该报删包')
 })
 
 test('删除：运行中的会话拒绝删除', async () => {

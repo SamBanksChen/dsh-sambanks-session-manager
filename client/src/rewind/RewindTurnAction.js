@@ -75,7 +75,7 @@ async function startRewind({ sessionId, messageId, turn, openSession, setBusy })
   const mode = data.isLatest === true && !hasAttachments ? 'replace' : 'fork'
   const lines = []
   if (mode === 'replace') {
-    lines.push(`将删除第 ${data.targetTurn} 轮及之后的提问与回复（共 ${data.removedTurns || 1} 轮），先备份源会话。`)
+    lines.push(`将删除第 ${data.targetTurn} 轮及之后的提问与回复（共 ${data.removedTurns || 1} 轮），源会话内容会先留在内存里，失败时按原样写回。`)
   } else {
     lines.push(`将保留源会话，从第 ${data.targetTurn} 轮之前新建分支。`)
   }

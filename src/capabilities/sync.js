@@ -4,10 +4,16 @@
  * 约定：
  *   - 包 = `SessionsExport/<树文件夹...>/<标题>-<id8>.jsonl.zstd`，一个会话一份；
  *     配对以**包内 header.id** 为准，标题/文件夹改名后仍能认出来。
- *   - 一致 = 内容指纹相同（事件 + 除 cwd 外的头字段）；不一致时按文件 mtime 判断谁新。
- *   - 镜像策略：本地较新 / 仅本地 → 写包；包较新 / 仅包 → 覆盖本地（旧日志先备份
- *     到 `SessionsExport/backup/`）；时间相同但内容不同 → 视为冲突，保留本地并写包。
- *   - 子智能体会话跟着父会话一起同步，包放在父会话所在文件夹；只列父会话。
+ *   - 方向不靠 mtime 猜：会话日志是只追加的事件流，比较两侧事件的**前缀关系**：
+ *       包内容是本地前缀 → 本地在上次同步之后追加过 → 写包（local-newer）
+ *       本地内容是包前缀 → 包里有本地没有的内容   → 导回（package-newer）
+ *       互不为前缀       → 两侧都改过、无法判定   → conflict，要人决定
+ *     内容指纹（事件 + 除 cwd 外的头字段）相同 → same。
+ *   - 只有「缺一边」或「互不为前缀」这种内容判不出来的项才要人决定，默认值：
+ *       仅本地 → 写包；仅包 → 导回 / 删除包；冲突 → 用本地覆盖包 / 用包覆盖本地。
+ *   - 动作：export 写包；import 覆盖本地；drop-package 直接删包；skip 不动。
+ *     **所有动作都不再自己留备份**：删除就是删除，备份是用户显式「导出」的事。
+ *   - 子会话不单独决策：父会话定了方向，子会话跟随（父会话一致时才用自己的方向）。
  *   - 只由 GUI 右键「同步…」调用，不注册成 agent 工具。
  */
 
@@ -125,22 +131,25 @@ async function localStamp(ctx, id) {
   return { mtimeMs: Date.now(), bytes: null }
 }
 
-/** 读完整字节（配对比较需要 hash）。 */
+/** 读完整字节（配对比较需要 hash）；`events` 只给前缀判定用，调用方用完即弃。 */
 async function localBytes(ctx, id) {
   await flushLive(ctx, id)
   const transcript = await readTranscript(ctx, id)
   if (!transcript) return null
   let hash = null
+  let events = null
   try {
     const parsed = parseLog(transcript.buffer)
     hash = contentHashOf(parsed.header, parsed.events)
+    events = parsed.events
   } catch {
-    // 坏日志不参与「内容一致」判定，按时间比较。
+    // 坏日志不参与「内容一致」判定，按冲突处理。
   }
   return {
     mtimeMs: transcript.mtimeMs,
     bytes: transcript.bytes,
     hash,
+    events,
     source: transcript.source,
   }
 }
@@ -191,21 +200,133 @@ async function scanPackages(root) {
   return found
 }
 
-function decide(local, pkg) {
-  if (!local && !pkg) return 'same'
-  if (!local) return 'package-only'
-  if (!pkg) return 'local-only'
+/**
+ * 前缀判定：短的那份事件是不是长的那份的开头。
+ * 会话日志只追加，所以这是「谁更新」的硬证据，不依赖文件 mtime。
+ */
+function isPrefixOf(shortEvents, longEvents) {
+  if (!Array.isArray(shortEvents) || !Array.isArray(longEvents)) return false
+  if (shortEvents.length === 0) return true
+  if (shortEvents.length > longEvents.length) return false
+  for (let at = 0; at < shortEvents.length; at += 1) {
+    if (JSON.stringify(shortEvents[at]) !== JSON.stringify(longEvents[at])) return false
+  }
+  return true
+}
+
+/** 两侧都有内容时定状态：指纹相同 → same；一方是另一方前缀 → 谁长谁新；否则 conflict。 */
+function decide(local, pkg, packageEvents) {
   if (local.hash && pkg.hash && local.hash === pkg.hash) return 'same'
-  if (local.mtimeMs > pkg.mtimeMs) return 'local-newer'
-  if (pkg.mtimeMs > local.mtimeMs) return 'package-newer'
+  if (!local.hash || !pkg.hash || !Array.isArray(local.events) || !Array.isArray(packageEvents)) return 'conflict'
+  if (isPrefixOf(packageEvents, local.events)) return 'local-newer'
+  if (isPrefixOf(local.events, packageEvents)) return 'package-newer'
   return 'conflict'
 }
 
-function actionOf(status) {
-  if (status === 'local-only' || status === 'local-newer' || status === 'conflict') return 'export'
-  if (status === 'package-only' || status === 'package-newer') return 'import'
+/**
+/**
+ * 每种状态可选的动作。第一个按整体方向重排（见 orderedActions），第二个是反方向：
+ * 反向允许，但执行前要二次确认（GUI 负责）；内容已证明方向的项也给反向，用户说了算。
+ */
+const ACTIONS = {
+  same: [],
+  'local-only': [
+    { action: 'export', label: '写包', tone: 'export' },
+    // 包里没有这个会话：按钮照常可选（只为对齐），但选了就是不执行（noop）。
+    { action: 'import', label: '导回', tone: 'import', noop: true },
+  ],
+  'local-newer': [
+    { action: 'export', label: '写包', tone: 'export' },
+    { action: 'import', label: '导回', tone: 'import' },
+  ],
+  'package-newer': [
+    { action: 'import', label: '导回', tone: 'import' },
+    { action: 'export', label: '写包', tone: 'export' },
+  ],
+  'package-only': [
+    { action: 'import', label: '导回', tone: 'import' },
+    { action: 'drop-package', label: '删包', tone: 'drop' },
+  ],
+  conflict: [
+    { action: 'export', label: '写包', tone: 'export' },
+    { action: 'import', label: '导回', tone: 'import' },
+  ],
+}
+
+/**
+ * 一个范围里的整体方向：能确定的项说了算。
+ *
+ * 「仅包」项内容上分不出「本地删了」和「另一台新加的」，但它不该自己决定方向——
+ * 同一次同步要么整体写包、要么整体导回（用户口径）。所以：
+ *   - 有「本地较新 / 仅本地」而没有「包较新」→ 方向 = 写包，仅包项按过期处理（删包）
+ *   - 有「包较新」而没有本地较新的项     → 方向 = 导回，仅包项跟着导回
+ *   - 两样都有（真的混合）               → mixed，逐项按各自状态走
+ *   - 什么都没有（全一致 / 只有仅包）    → import（只有包，说明包里是外部新加的）
+ */
+function directionOf(items) {
+  let localAhead = 0
+  let packageAhead = 0
+  let packageOnly = 0
+  for (const item of items) {
+    if (item.status === 'local-only' || item.status === 'local-newer') localAhead += 1
+    else if (item.status === 'package-newer') packageAhead += 1
+    else if (item.status === 'package-only') packageOnly += 1
+  }
+  if (localAhead > 0 && packageAhead === 0) return 'export'
+  if (packageAhead > 0 && localAhead === 0) return 'import'
+  if (localAhead > 0 && packageAhead > 0) return 'mixed'
+  if (packageOnly > 0) return 'import'
+  return 'none'
+}
+
+/** 状态 + 整体方向 → 这一项默认做什么。 */
+function defaultAction(status, direction) {
+  if (status === 'local-only' || status === 'local-newer') return 'export'
+  if (status === 'package-newer') return 'import'
+  // 冲突：跟着整体方向走（导回时说明包那边更新），混合或没方向时保本地。
+  if (status === 'conflict') return direction === 'import' ? 'import' : 'export'
+  if (status === 'package-only') return direction === 'export' ? 'drop-package' : 'import'
   return 'skip'
 }
+
+function actionsOf(status) {
+  return ACTIONS[status] || []
+}
+
+/** 选项排序：这一项按整体方向算出来的默认动作排最前，和顶部「全部」的顺序一致。 */
+function orderedActions(item, direction) {
+  const options = actionsOf(item.status)
+  if (options.length < 2) return options
+  const preferred = defaultAction(item.status, direction)
+  const first = options.find((option) => option.action === preferred)
+  return first ? [first, ...options.filter((option) => option.action !== preferred)] : options
+}
+
+/** 用户给的逐项选择：只保留字符串值，其余忽略。 */
+function normalizeOverrides(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
+  const out = {}
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof key !== 'string' || key.length === 0) continue
+    if (typeof value !== 'string' || value.length === 0) continue
+    out[key] = value
+  }
+  return out
+}
+
+/** 定这一项这次做什么：合法覆盖优先，否则按整体方向给默认动作。 */
+function resolveAction(item, overrides, direction) {
+  const options = actionsOf(item.status)
+  if (options.length === 0) return 'skip'
+  const wanted = Object.prototype.hasOwnProperty.call(overrides, item.sessionId) ? overrides[item.sessionId] : null
+  const chosen = typeof wanted === 'string' ? options.find((option) => option.action === wanted) : null
+  // 选了 noop 的选项：显示上算选中，执行时什么都不做。
+  if (chosen) return chosen.noop === true ? 'skip' : chosen.action
+  const fallback = defaultAction(item.status, direction)
+  const preferred = options.find((option) => option.action === fallback) || options[0]
+  return preferred.noop === true ? 'skip' : preferred.action
+}
+
 
 function trimSession(row, extra = {}) {
   return {
@@ -238,8 +359,23 @@ async function describePair(ctx, row, pkg) {
     : stamp
       ? { mtimeMs: stamp.mtimeMs, bytes: stamp.bytes, live: row.live === true }
       : null
-  // 本地读不出来时宁可标成冲突（保留本地），也不拿包去覆盖。
-  const status = pkg ? (local ? decide(local, pkg) : 'conflict') : localInfo ? 'local-only' : 'same'
+  let status = 'same'
+  if (pkg && local) {
+    // 指纹不同时才读包内事件做前缀判定：一次只hold一对，不把事件留在计划里。
+    let packageEvents = null
+    if (!(local.hash && pkg.hash && local.hash === pkg.hash)) {
+      try {
+        packageEvents = parseLog(await readFile(pkg.file)).events
+      } catch {
+        packageEvents = null
+      }
+    }
+    status = decide(local, pkg, packageEvents)
+  } else if (pkg) {
+    status = 'package-only'
+  } else if (localInfo) {
+    status = 'local-only'
+  }
   return {
     ...trimSession(row),
     local: localInfo,
@@ -278,6 +414,7 @@ export async function buildSyncPlan(ctx, args) {
   }
   const workspacePath = workspace.path
   const tree = treeOf(store, workspace.id)
+  const overrides = normalizeOverrides(args.overrides)
 
   let scope
   if (nodeId) {
@@ -427,12 +564,37 @@ export async function buildSyncPlan(ctx, args) {
     }
   }
 
+  // 整体方向：由能确定的项决定，仅包项跟着走（见 directionOf）。
+  const flat = entries.flatMap((entry) => [entry, ...(entry.children || [])])
+  const direction = directionOf(flat)
+
+  // 每项附上可选动作与这次的动作；子会话跟着父会话，父会话一致时用自己的默认。
+  for (const entry of entries) {
+    entry.actions = orderedActions(entry, direction)
+    entry.action = resolveAction(entry, overrides, direction)
+    if (entry.status !== 'same' && entry.action !== defaultAction(entry.status, direction)) entry.reversed = true
+    for (const child of entry.children || []) {
+      child.actions = orderedActions(child, direction)
+      const allowed = child.actions.map((option) => option.action)
+      const wanted = Object.prototype.hasOwnProperty.call(overrides, child.sessionId) ? overrides[child.sessionId] : null
+      if (typeof wanted === 'string' && allowed.includes(wanted)) {
+        child.action = wanted
+        child.overridden = true
+        continue
+      }
+      const inherited = entry.action !== 'skip' && child.status !== 'same' && allowed.includes(entry.action)
+      child.action = inherited ? entry.action : resolveAction(child, {}, direction)
+      if (inherited) child.followsParent = true
+      if (child.status !== 'same' && child.action !== defaultAction(child.status, direction)) child.reversed = true
+    }
+  }
+
+  // 要动的排前面，「一致」沉底。
   entries.sort((left, right) => {
-    if (left.status === 'package-only' && right.status !== 'package-only') return 1
-    if (right.status === 'package-only' && left.status !== 'package-only') return -1
+    if (left.status === 'same' && right.status !== 'same') return 1
+    if (right.status === 'same' && left.status !== 'same') return -1
     return String(left.title || left.sessionId).localeCompare(String(right.title || right.sessionId), 'zh-CN')
   })
-
   const summary = {
     entries: entries.length,
     subagents: entries.reduce((sum, entry) => sum + entry.children.length, 0),
@@ -442,20 +604,30 @@ export async function buildSyncPlan(ctx, args) {
     packageOnly: 0,
     packageNewer: 0,
     conflict: 0,
+    decision: 0,
+    reversed: 0,
     pending: 0,
+    direction,
+    actions: { export: 0, import: 0, 'drop-package': 0 },
   }
-  const count = (status) => {
+  const count = (item) => {
+    const status = item.status
     if (status === 'local-only') summary.localOnly += 1
     else if (status === 'local-newer') summary.localNewer += 1
     else if (status === 'package-only') summary.packageOnly += 1
     else if (status === 'package-newer') summary.packageNewer += 1
     else if (status === 'conflict') summary.conflict += 1
     else summary.same += 1
-    if (actionOf(status) !== 'skip') summary.pending += 1
+    if (actionsOf(status).filter((option) => option.noop !== true).length > 1) summary.decision += 1
+    if (item.reversed) summary.reversed += 1
+    if (item.action && item.action !== 'skip') {
+      summary.pending += 1
+      if (Object.prototype.hasOwnProperty.call(summary.actions, item.action)) summary.actions[item.action] += 1
+    }
   }
   for (const entry of entries) {
-    count(entry.status)
-    for (const child of entry.children) count(child.status)
+    count(entry)
+    for (const child of entry.children) count(child)
   }
 
   return {
@@ -513,7 +685,31 @@ async function importOne(ctx, item, workspacePath, workspace) {
   }
 }
 
-/** 执行同步（先算最新计划，再按状态写/导）。 */
+/**
+ * 删包：直接删掉这个会话在 `SessionsExport` 下的所有包（同一 id 只应有一份，
+ * 改名/移动留下的残留一起收）。不留备份——删除就是删除。
+ */
+async function dropPackageOne(item, packages) {
+  const seen = new Set()
+  const files = []
+  const push = (pkg) => {
+    if (!pkg || typeof pkg.file !== 'string' || pkg.file.length === 0) return
+    const key = resolve(pkg.file)
+    if (seen.has(key)) return
+    seen.add(key)
+    files.push(pkg.file)
+  }
+  push(item.package)
+  for (const pkg of packages) {
+    if (pkg.id === item.sessionId) push(pkg)
+  }
+  if (files.length === 0) throw new Error('没有找到这个会话的包（可能已被删除），刷新后再同步')
+  for (const file of files) await rm(file, { force: true })
+  await recordTransaction({ op: 'sync-delete-package', id: item.sessionId, files })
+  return { id: item.sessionId, title: item.title, files }
+}
+
+/** 执行同步（先算最新计划，再按每项的动作写包 / 导回 / 删包）。 */
 export async function applySync(ctx, args) {
   const plan = await buildSyncPlan(ctx, args)
   const packages = await scanPackages(exportDir(plan.scope.workspacePath))
@@ -524,11 +720,18 @@ export async function applySync(ctx, args) {
       : null
   if (!workspace) throw new Error('找不到工作区，无法同步')
 
-  const result = { scope: plan.scope, exported: [], imported: [], skipped: [], failures: [] }
+  const result = {
+    scope: plan.scope,
+    exported: [],
+    imported: [],
+    deletedPackages: [],
+    skipped: [],
+    failures: [],
+  }
   for (const entry of plan.entries) {
     const items = [entry, ...(entry.children || [])]
     for (const item of items) {
-      const action = actionOf(item.status)
+      const action = item.action || 'skip'
       if (action === 'skip') {
         result.skipped.push({ id: item.sessionId, title: item.title, status: item.status })
         continue
@@ -539,8 +742,12 @@ export async function applySync(ctx, args) {
             ? join(exportDir(plan.scope.workspacePath), ...safeFolders(item.folderTitles))
             : entry.exportDir
           result.exported.push(await exportOne(ctx, item, dir, packages))
-        } else {
+        } else if (action === 'import') {
           result.imported.push(await importOne(ctx, item, plan.scope.workspacePath, workspace))
+        } else if (action === 'drop-package') {
+          result.deletedPackages.push(await dropPackageOne(item, packages))
+        } else {
+          throw new Error(`不认识的动作：${action}`)
         }
       } catch (error) {
         result.failures.push({
@@ -562,6 +769,11 @@ export function syncCapabilities() {
       workspaceId: { type: 'string', description: '工作区 id（文件夹同步必填；会话同步可省略）' },
       nodeId: { type: 'string', description: '要同步的文件夹节点 id' },
       sessionId: { type: 'string', description: '要同步的会话 id（与 nodeId 二选一）' },
+      overrides: {
+        type: 'object',
+        description: '逐项动作：{会话 id: export|import|drop-package}；只对当次执行有效，非法值回落默认',
+        additionalProperties: { type: 'string' },
+      },
     },
     additionalProperties: false,
   }
@@ -570,7 +782,8 @@ export function syncCapabilities() {
       id: 'backup.sync-plan',
       toolName: 'sync-plan',
       agentTool: false,
-      description: '比对会话树范围与 SessionsExport 包的时间/内容，返回每项「一致/本地较新/包较新/仅本地/仅包」。',
+      description:
+        '比对会话树范围与 SessionsExport 包：按事件前缀判方向，返回每项状态、可选动作与本次动作（一致/本地较新/包较新/仅本地/仅包/冲突）。',
       parameters,
       run: async (ctx, args) => buildSyncPlan(ctx, args),
     },
@@ -578,7 +791,7 @@ export function syncCapabilities() {
       id: 'backup.sync-apply',
       toolName: 'sync-apply',
       agentTool: false,
-      description: '按最新计划执行同步：本地较新/仅本地写包，包较新/仅包覆盖本地（旧日志先备份到 SessionsExport/backup）。',
+      description: '按每项动作执行：写包 / 包覆盖本地 / 删包（真删，不留备份）；一致与不动跳过。',
       parameters,
       meta: { destructive: true, needsConfirm: true },
       run: async (ctx, args) => applySync(ctx, args),

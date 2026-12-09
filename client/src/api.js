@@ -37,8 +37,7 @@ export const loadOverview = () => call(API.overview)
 
 export const act = (action, ids, extra) => {
   const body = { action, ids }
-  if (typeof extra === 'boolean') body.backup = extra
-  else if (extra && typeof extra === 'object') Object.assign(body, extra)
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) Object.assign(body, extra)
   return call(API.action, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 }
 
@@ -68,8 +67,8 @@ export const loadSyncPlan = (target) => {
   return call(`${API.syncPlan}?${params.toString()}`)
 }
 
-/** 执行同步：服务端重新算一遍计划再写。 */
-export const applySync = (target) =>
+/** 执行同步：服务端重新算一遍计划，再按每项选中的方向执行。 */
+export const applySync = (target, overrides) =>
   call(API.syncApply, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -77,5 +76,6 @@ export const applySync = (target) =>
       workspaceId: target.workspaceId || '',
       nodeId: target.nodeId || '',
       sessionId: target.sessionId || '',
+      overrides: overrides && typeof overrides === 'object' && !Array.isArray(overrides) ? overrides : {},
     }),
   })

@@ -166,12 +166,13 @@ export async function importSessionBuffer(ctx, options) {
   let overwritten = false
   if (existing) {
     if (overwrite) {
-      // 覆盖 = 先备份并删掉同 id 的旧会话，再用原 id 导入；删除失败就中止这一项。
+      // 覆盖 = 删掉同 id 的旧会话，再用原 id 导入；删除失败就中止这一项。
+      // `keepPackages`：正在导入的包就是这次覆盖的源，别把源文件一起删了。
       await deleteSession(ctx, originalId, {
-        backup: true,
         fallbackCwd: targetCwd,
         header: existing.header || null,
         keepPlacement,
+        keepPackages: true,
         op,
       })
       overwritten = true

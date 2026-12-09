@@ -14,10 +14,12 @@ import {
   colorBus,
   currentSessionRef,
   folderMenuBus,
+  pluginContext,
   requestConfirm,
   requestInfo,
   syncBus,
 } from './buses.js'
+import { afterSessionsDeleted } from './sessionView.js'
 import { ConfirmDialogHost } from './sidebar/ConfirmDialogHost.js'
 import { TreeSidebar } from './sidebar/TreeSidebar.js'
 import { SessionManagerSection } from './settings/Section.js'
@@ -31,6 +33,8 @@ export const name = 'dsh-sambanks-session-manager'
 export const inject = ['slots', 'contextMenus']
 
 export function apply(ctx) {
+  pluginContext.ctx = ctx
+
   ctx.effect(() => {
     const style = document.createElement('style')
     style.setAttribute('data-session-manager', '1')
@@ -151,14 +155,19 @@ export function apply(ctx) {
           }
           return [
             { id: 'new-folder', label: '新建子文件夹', icon: { key: 'sm.folder-add' }, run: runAction('newFolder') },
-            { id: 'rename', label: '重命名', icon: { key: 'workspace.rename' }, run: runAction('rename') },
+            {
+              id: 'rename',
+              label: '重命名',
+              icon: { key: 'workspace.rename' },
+              run: runAction('rename'),
+            },
+            { id: 'color', label: '颜色…', icon: { key: 'sm.color' }, run: runAction('color') },
             {
               id: 'sync',
               label: '同步…',
               icon: { key: 'sm.sync' },
               run: () => syncBus.send({ workspaceId: value.workspaceId, nodeId: value.nodeId, title: value.title }),
             },
-            { id: 'color', label: '颜色…', icon: { key: 'sm.color' }, run: runAction('color') },
             {
               id: 'delete',
               label: '删除文件夹',
@@ -241,6 +250,12 @@ export function apply(ctx) {
                     if (failures.length > 0) throw new Error(failures[0].reason || '删除失败')
                     const deleted = result && Array.isArray(result.deleted) ? result.deleted : []
                     if (deleted.length === 0) throw new Error('没有可删除的会话记录')
+                    // DSH 不会自己关掉已打开的会话视图；删的是当前这个就切到别的会话，
+                    // 否则标题会退化成 id（并且列表里可能残留一行）。
+                    await afterSessionsDeleted(
+                      deleted.map((item) => item && item.id).filter(Boolean),
+                      { wasCurrent: deletingCurrent },
+                    )
                     window.dispatchEvent(new Event('session-manager:refresh'))
                   } catch (error) {
                     const reason = error && error.message ? error.message : String(error)

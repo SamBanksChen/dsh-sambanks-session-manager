@@ -9,6 +9,7 @@ import { API, TRUST, act, doExport, loadOverview } from '../api.js'
 import { formatTime } from '../format.js'
 import { IconArchive, IconQueue, IconTrash, IconUnarchive, MenuUi, portalToBody } from '../ui.js'
 import { WorkspaceGroup } from './parts.js'
+import { afterSessionsDeleted } from '../sessionView.js'
 
 export function SessionManagerSection() {
   const [state, setState] = React.useState({ error: null, data: null })
@@ -19,7 +20,6 @@ export function SessionManagerSection() {
   const [busy, setBusy] = React.useState(false)
   const [notice, setNotice] = React.useState(null)
   const [pendingDelete, setPendingDelete] = React.useState(null)
-  const [backupOnDelete, setBackupOnDelete] = React.useState(false)
   const [importFiles, setImportFiles] = React.useState(null)
   const [overwriteImport, setOverwriteImport] = React.useState(false)
   const [importWorkspace, setImportWorkspace] = React.useState('')
@@ -355,6 +355,10 @@ export function SessionManagerSection() {
     try {
       const result = await act(action, ids, backup)
       const failures = result && Array.isArray(result.failures) ? result.failures : []
+      if (action === 'delete' && failures.length === 0) {
+        // 列表在客户端是一份投影，删完要重拉，否则会残留一行、标题退化成 id。
+        await afterSessionsDeleted(ids, {})
+      }
       setNotice({
         failed: failures.length > 0,
         text: failures.length > 0 ? `完成，${failures.length} 项失败：${failures[0].reason || ''}` : `完成（${ids.length} 项）`,
@@ -518,7 +522,7 @@ export function SessionManagerSection() {
               checked: overwriteImport,
               onChange: (event) => setOverwriteImport(event.target.checked),
             }),
-            '覆盖同 id 的已有会话（先备份原会话再替换；不勾选则新建副本）',
+            '覆盖同 id 的已有会话（直接替换，不备份；不勾选则新建副本）',
           ),
           h(
             'div',
@@ -599,16 +603,7 @@ export function SessionManagerSection() {
             { className: 'smt-modal-box', onClick: (event) => event.stopPropagation() },
             h('div', { className: 'smt-modal-title' }, `确认删除 ${pendingDelete.length} 个会话？`),
             h('div', { className: 'smt-modal-text' }, '删除会移除日志文件，不可撤销。'),
-            h(
-              'label',
-              { className: 'sm-import-check' },
-              h('input', {
-                type: 'checkbox',
-                checked: backupOnDelete,
-                onChange: () => setBackupOnDelete(!backupOnDelete),
-              }),
-              '删除前备份到 SessionsExport/backup/',
-            ),
+            h('div', { className: 'sm-import-hint' }, '删除会连同 SessionsExport 里对应的同步包一起删掉，不留备份；要留副本请先「导出」。'),
             h(
               'div',
               { className: 'smt-modal-actions' },
@@ -621,7 +616,7 @@ export function SessionManagerSection() {
                 onClick: () => {
                   const ids = pendingDelete
                   setPendingDelete(null)
-                  void run('delete', ids, backupOnDelete)
+                  void run('delete', ids)
                 },
               }, '确认删除'),
             ),

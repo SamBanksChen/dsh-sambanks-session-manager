@@ -13,7 +13,7 @@
 
 | | 最近一轮（不可逆） | 更早轮次 / 带附件（分叉） |
 | --- | --- | --- |
-| 原会话 | 备份后删除 | 保留 |
+| 原会话 | 内存留档后删除 | 保留 |
 | 新会话 | 新 id，替换原位置（独立根会话） | 新 id，独立根会话（不写 `parentSession`） |
 | 旧输入/输出 | 从新日志中消失 | 仍在原会话 |
 | 上下文提示 | 系统提示注入 | 不插入 |
@@ -23,7 +23,7 @@
 
 ### 2.1 同 id 重建的约束
 
-- 冷会话（`sessions.get(id) === undefined`）可以同 id 重建：备份 → 删旧目录 → 用同 id 与目标轮之前的前缀重建，能打开、能读，树/工作区保持。
+- 冷会话（`sessions.get(id) === undefined`）可以同 id 重建：内存留档 → 删旧目录 → 用同 id 与目标轮之前的前缀重建，能打开、能读，树/工作区保持。
 - 活会话删除后 `agent` 仍留在 `ctx.agents` 注册表；`agent.scope.dispose()` 只释放 scope，不注销注册，同 id 重建报 `agent "<id>" is already registered`。
 - 因此主路径是**新 id 替换**；同 id 重建只作为冷会话特例，不进 UI 主流程。
 - 已知代价：被删除的活会话会留下一个已停止但未注销的 agent 注册项，直到 DSH 重启或插件重载。不为此访问 `ctx.agents` 私有表。
@@ -34,6 +34,13 @@
 - 旧式带 `parentSession` 的分支保留原样；删除源会话不会删除它们，只会在它们头上留下悬空父指针，原生版本图可能显示 ghost。本模块的新分支不产生这种指针。
 - 因为分支是独立会话，源会话是否还有分支不作为 replace 的前置条件，只给一条 warning。
 - 标题：前缀里通常已有标题；若标题是在目标轮之后才改的，重建后补写标题。
+
+### 2.3 与同步的关系
+
+- **每次回溯都生成新 id**（`session-<uuid4>`），不复用源 id：replace 的源会话被删掉，fork 的源会话原样保留。因此多次回溯 + 同步会自然产生多个独立会话、各自一个包（`-<id8>` 后缀区分），这是「回溯出的会话与旧会话并存」的正常形态，不是重复同步。
+- 新会话头行**没有**指向旧会话的字段：`sourceSessionId` / `replaces` 只在事件层的 `session-manager/rewind` 标记里。
+- replace 的源会话**不留备份**（原始字节只放内存，失败时写回）；如果它在该文件夹里已有同步包，删会话时会顺带删包，同步不会把它导回来。想找回旧内容只能靠之前显式「导出」的副本。
+- 落在 `SessionsExport/` 根层的旧备份（1.1.x 及更早的 rewind 产物）不会被文件夹范围的同步认成包，但和同步包长得一样：不要把它们移进 `<工作区>/SessionsExport/<文件夹>/`，否则下次同步会当成仅包导回。
 
 ## 3. 边界与前置检查
 
@@ -131,11 +138,11 @@ inheritedEventCount = prefix.length
 
 ## 7. 失败与恢复
 
-- 删除前必须备份原始日志；备份失败则停止。
-- 新会话创建失败：用备份重建旧日志（`persistence.create` + append + flush），树/工作区保持原样。
+- 删除前把源会话原始字节读进内存（不落盘）；新会话建好后再删源会话。
+- 新会话创建失败：用内存里的原始字节重建旧日志（`persistence.create` + append + flush），树/工作区保持原样。
 - 替换模式下旧 id 已删除、新 id 未创建时失败：恢复旧日志并报告，不把半截状态当成功。
 - 运行中的源会话：先取消/等待；`deleteSession` 自身仍拒绝运行中会话。
-- 不做自动重放；事务日志记录 `replace`/`fork` 的备份路径与结果。
+- 不做自动重放；事务日志记录 `replace`/`fork` 的模式与结果。
 
 ## 8. 测试覆盖
 
@@ -144,10 +151,10 @@ inheritedEventCount = prefix.length
 | 边界 / 前缀 / 稠密 | 纯函数单测（第 1 轮、第 N 轮、中断轮） |
 | 计数与标记 | 多轮回溯后 `count` 递增；分叉不递增 |
 | 提示注入 | seed 无 `user/message` notice；旧 notice 降级为标记；runtime context 注册成功 |
-| 冷会话同 id | 备份 → 删目录 → 重建 → 可打开可读、cut 正确、`session_doctor` 无问题 |
+| 冷会话同 id | 内存留档 → 删目录 → 重建 → 可打开可读、cut 正确、`session_doctor` 无问题 |
 | 活会话替换 | 新 id 创建、旧会话删除、树/工作区/标题迁移 |
 | 活会话同 id | 已证实失败（`agent already registered`），不作为主路径 |
-| 失败恢复 | 注入删除后失败，备份恢复成功；创建前失败保持源会话 |
+| 失败恢复 | 注入删除后失败，内存留档恢复成功；创建前失败保持源会话 |
 | 导出 / 导入 | seeded 新会话 cut 重算正确、可续聊 |
 | 模型 / 强度 / 权限 | 新会话 `request/header` 与 permission 事件正确 |
 | 界面 | 操作行位置、确认框、草稿填入、附件强制分叉 |
@@ -162,7 +169,7 @@ inheritedEventCount = prefix.length
 capability rewind.apply       （工具 session_rewind）
   { id, mode: 'replace'|'fork', messageId?, turn?, eventSeq?, text?, defer?,
     provider?, model?, reasoningEffort?, maxTokens?, permission? }
-  → { ok, sessionId, mode, count, removedTurns, backupFile, warnings, draftText?, hasAttachments, deferred }
+→ { ok, sessionId, mode, count, removedTurns, warnings, draftText?, hasAttachments, deferred }
 
 capability rewind.options     （工具 session_rewind-options）
   { id, messageId?, turn? }

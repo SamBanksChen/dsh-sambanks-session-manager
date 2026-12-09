@@ -1,9 +1,11 @@
 /**
- * 会话树右键「同步…」弹窗：比对会话树范围与 `SessionsExport` 里的包，
- * 列出两侧时间与谁更新，点「同步」按最新方向写包 / 覆盖本地。
+ * 会话树右键「同步…」弹窗。
  *
- * 挂在 `shell.overlay`，右键菜单的 `run` 在 React 树外触发，弹窗宿主常驻才不会
- * 「点了没反应」。数据全部走 `/api/session-manager/sync-*`。
+ * 口径：一次同步只有一个整体方向——能确定的项（本地较新 / 仅本地 / 包较新）定方向，
+ * 「仅包」这种内容判不出来的项跟着方向走（写包方向下按过期删包，导回方向下跟着导回）。
+ * 每张卡片整块涂成方向色，点一下换到反方向；「全部」把同方向的项一次设好。
+ * 与判断方向相反的项，点同步时要再点一次确认。
+ * 数据走 `/api/session-manager/sync-*`，挂在 `shell.overlay`。
  */
 import { React, h } from '../react.js'
 import { applySync, loadSyncPlan } from '../api.js'
@@ -11,63 +13,130 @@ import { formatTime } from '../format.js'
 import { syncBus } from '../buses.js'
 import { portalToBody } from '../ui.js'
 
-const STATUS = {
-  same: { label: '一致', hint: '' },
-  'local-newer': { label: '本地较新', hint: '写包' },
-  'package-newer': { label: '包较新', hint: '覆盖本地' },
-  'local-only': { label: '仅本地', hint: '写包' },
-  'package-only': { label: '仅包', hint: '导回' },
-  conflict: { label: '内容不同', hint: '保留本地并写包' },
+const DIRECTION_LABEL = {
+  export: '写包',
+  import: '导回',
+  mixed: '混合（按每项自己走）',
+  none: '没有要同步的内容',
 }
 
-function statusMeta(status) {
-  return STATUS[status] || { label: String(status || ''), hint: '' }
+const ACTION_LABEL = { export: '写包', import: '导回', 'drop-package': '删包', skip: '一致' }
+
+const ACTION_TONE = { export: 'export', import: 'import', 'drop-package': 'drop', skip: 'ok' }
+
+function shortClock(ms) {
+  const text = formatTime(ms)
+  return text ? text.slice(5) : ''
 }
 
-function timeLine(entry) {
-  const local = entry.local ? formatTime(entry.local.mtimeMs) || '内存中' : '—'
-  const pkg = entry.package ? formatTime(entry.package.mtimeMs) || '—' : '—'
+function timeLine(item) {
+  const local = item.local ? shortClock(item.local.mtimeMs) || '内存中' : '无'
+  const pkg = item.package ? shortClock(item.package.mtimeMs) || '—' : '无'
   return `本地 ${local} · 包 ${pkg}`
 }
 
 function childNote(entry) {
-  const children = Array.isArray(entry.children) ? entry.children : []
-  if (children.length === 0) return ''
-  const pending = children.filter((child) => child.status !== 'same').length
-  return pending > 0 ? `含 ${children.length} 个子会话，${pending} 项待同步` : `含 ${children.length} 个子会话`
+  const count = Array.isArray(entry.children) ? entry.children.length : 0
+  return count > 0 ? ` · ${count} 个子会话跟随` : ''
 }
 
-function rowElement(entry) {
-  const meta = statusMeta(entry.status)
-  const note = childNote(entry)
+function choiceChips(item, current, busy, onPick) {
+  return h(
+    'span',
+    { className: 'sm-sync-chips' },
+    ...item.actions.map((option) =>
+      h(
+        'button',
+        {
+          key: option.action,
+          type: 'button',
+          className: 'sm-sync-chip',
+          'data-tone': option.tone,
+          'data-active': current === option.action ? 'true' : 'false',
+          'data-noop': option.noop === true ? 'true' : 'false',
+          title: option.noop === true ? '包里没有这个会话，选了也不会执行' : option.action,
+          disabled: busy === true,
+          onClick: (event) => {
+            event.stopPropagation()
+            onPick(item, option.action)
+          },
+        },
+        option.label,
+      ),
+    ),
+  )
+}
+
+function actionCard(entry, action, cardTone, busy, onPick) {
+  const options = Array.isArray(entry.actions) ? entry.actions : []
+  const decision = options.length > 1
+  const flip = () => {
+    if (!decision || busy) return
+    const other = options.find((option) => option.action !== action)
+    if (other) onPick(entry, other.action)
+  }
   return h(
     'div',
-    { className: 'sm-sync-row', key: entry.sessionId, 'data-status': entry.status },
+    {
+      className: 'sm-sync-card',
+      key: entry.sessionId,
+      'data-tone': cardTone,
+      'data-clickable': decision ? 'true' : 'false',
+      onClick: flip,
+      title: decision ? '点一行换方向' : undefined,
+    },
     h(
       'div',
-      { className: 'sm-sync-line' },
-      h('span', { className: 'sm-sync-title', title: entry.package && entry.package.name ? entry.package.name : entry.sessionId }, entry.title || entry.sessionId),
-      h('span', { className: 'sm-sync-badge', 'data-status': entry.status }, meta.label),
-      meta.hint ? h('span', { className: 'sm-sync-hint' }, `→ ${meta.hint}`) : null,
+      { className: 'sm-sync-card-main' },
+      h('span', { className: 'sm-sync-card-title' }, entry.title || entry.sessionId),
+      h('span', { className: 'sm-sync-card-meta' }, timeLine(entry) + childNote(entry)),
+      decision
+        ? choiceChips(entry, action, busy, onPick)
+        : h('span', { className: 'sm-sync-chip', 'data-tone': ACTION_TONE[action] || 'ok', 'data-active': 'true' }, ACTION_LABEL[action] || action),
     ),
-    h('div', { className: 'sm-sync-meta' }, timeLine(entry)),
-    note ? h('div', { className: 'sm-sync-meta' }, note) : null,
+  )
+}
+
+/** 父会话一致时，才把子会话逐条列出来（否则它们跟着父会话走）。 */
+function childRows(entry, overrides, busy, onPick) {
+  const children = Array.isArray(entry.children) ? entry.children : []
+  const list = entry.status === 'same' && children.length > 0 ? children.filter((child) => child.status !== 'same') : []
+  if (list.length === 0) return null
+  return h(
+    'div',
+    { className: 'sm-sync-child-list' },
+    ...list.map((child) =>
+      h(
+        'div',
+        { className: 'sm-sync-card sm-sync-card-child', key: child.sessionId, 'data-tone': ACTION_TONE[child.action] || 'ok' },
+        h(
+          'div',
+          { className: 'sm-sync-card-main' },
+          h('span', { className: 'sm-sync-card-title' }, h('span', { className: 'sm-sync-child-mark' }, '↳'), child.title || child.sessionId),
+          h('span', { className: 'sm-sync-card-meta' }, timeLine(child)),
+          Array.isArray(child.actions) && child.actions.length > 1
+            ? choiceChips(child, overrides[child.sessionId] || child.action, busy, onPick)
+            : h('span', { className: 'sm-sync-chip', 'data-tone': ACTION_TONE[child.action] || 'ok', 'data-active': 'true' }, ACTION_LABEL[child.action] || '一致'),
+        ),
+      ),
+    ),
   )
 }
 
 export function SyncDialogHost() {
   const [request, setRequest] = React.useState(null)
   const [state, setState] = React.useState({ loading: false, error: null, plan: null, busy: false, result: null })
+  const [overrides, setOverrides] = React.useState({})
+  const [armed, setArmed] = React.useState(false)
 
-  React.useEffect(
-    () => syncBus.subscribe((payload) => setRequest({ ...payload })),
-    [],
-  )
+  React.useEffect(() => syncBus.subscribe((payload) => setRequest({ ...payload })), [])
 
   React.useEffect(() => {
     if (!request) return undefined
     let cancelled = false
     setState({ loading: true, error: null, plan: null, busy: false, result: null })
+    setOverrides({})
+    setArmed(false)
     loadSyncPlan(request)
       .then((plan) => {
         if (!cancelled) setState({ loading: false, error: null, plan, busy: false, result: null })
@@ -85,34 +154,98 @@ export function SyncDialogHost() {
   const close = () => {
     if (state.busy) return
     setRequest(null)
+    setOverrides({})
+    setArmed(false)
     setState({ loading: false, error: null, plan: null, busy: false, result: null })
   }
 
+  const plan = state.plan
+  const rows = plan ? plan.entries || [] : []
+  const direction = plan && plan.summary ? plan.summary.direction : 'none'
+  const cardTone = direction === 'import' ? 'import' : direction === 'export' ? 'export' : ''
+  const toneOf = (item, action) => (item.status === 'same' ? 'ok' : cardTone || ACTION_TONE[action] || 'ok')
+  const actionOf = (item) => {
+    const wanted = overrides[item.sessionId]
+    const options = Array.isArray(item.actions) ? item.actions : []
+    if (typeof wanted === 'string' && options.some((option) => option.action === wanted)) return wanted
+    return item.action || 'skip'
+  }
+  /** 计划里每项的第一个动作就是判断方向给的默认动作。 */
+  const defaultOf = (item) => (Array.isArray(item.actions) && item.actions[0] ? item.actions[0].action : 'skip')
+  /** 选中 noop 的项显示上算选中，但执行时等于不动。 */
+  const effectiveOf = (item) => {
+    const action = actionOf(item)
+    const option = (Array.isArray(item.actions) ? item.actions : []).find((entry) => entry.action === action)
+    return option && option.noop === true ? 'skip' : action
+  }
+  const reversed = rows.filter((entry) => effectiveOf(entry) !== 'skip' && actionOf(entry) !== defaultOf(entry))
+  const pending = rows.filter((entry) => effectiveOf(entry) !== 'skip').length
+
+  const pick = (item, action) => {
+    if (state.busy) return
+    const option = (Array.isArray(item.actions) ? item.actions : []).find((entry) => entry.action === action)
+    if (!option) return
+    setArmed(false)
+    setOverrides((current) => ({ ...current, [item.sessionId]: action }))
+  }
+
+  /** 全部按同一方向：写包方向下仅包项就是删包（和单行默认一致），仅本地那种没东西可导回的项不动。 */
+  const setAll = (directionWanted) => {
+    if (state.busy) return
+    setArmed(false)
+    setOverrides((current) => {
+      const next = { ...current }
+      for (const entry of rows) {
+        const options = Array.isArray(entry.actions) ? entry.actions : []
+        const target = directionWanted === 'import' ? 'import' : entry.status === 'package-only' ? 'drop-package' : 'export'
+        const can = options.some((option) => option.action === target)
+        if (can) next[entry.sessionId] = target
+      }
+      return next
+    })
+  }
+
   const run = async () => {
-    if (state.busy || !state.plan) return
+    if (state.busy || !plan || pending === 0) return
+    // 反向项：先点一次只是亮红字，再点一次才真执行。
+    if (reversed.length > 0 && !armed) {
+      setArmed(true)
+      return
+    }
+    setArmed(false)
     setState((current) => ({ ...current, busy: true, error: null, result: null }))
     try {
-      const result = await applySync(request)
+      const result = await applySync(request, overrides)
       window.dispatchEvent(new Event('session-manager:refresh'))
-      const plan = await loadSyncPlan(request).catch(() => null)
-      setState((current) => ({ ...current, busy: false, plan: plan || current.plan, result }))
+      const next = await loadSyncPlan(request).catch(() => null)
+      setOverrides({})
+      setState((current) => ({ ...current, busy: false, plan: next || current.plan, result }))
     } catch (error) {
       setState((current) => ({ ...current, busy: false, error: error.message }))
     }
   }
 
-  const plan = state.plan
-  const summary = plan ? plan.summary : null
-  const pending = summary ? summary.pending : 0
   const result = state.result
   const failures = result && Array.isArray(result.failures) ? result.failures : []
   const doneParts = []
   if (result) {
-    if (result.exported && result.exported.length > 0) doneParts.push(`写入 ${result.exported.length} 个包`)
-    if (result.imported && result.imported.length > 0) doneParts.push(`导回 ${result.imported.length} 个会话`)
+    if (result.exported && result.exported.length > 0) doneParts.push(`写包 ${result.exported.length}`)
+    if (result.imported && result.imported.length > 0) doneParts.push(`导回 ${result.imported.length}`)
+    if (result.deletedPackages && result.deletedPackages.length > 0) doneParts.push(`删包 ${result.deletedPackages.length}`)
     if (failures.length > 0) doneParts.push(`${failures.length} 个失败`)
     if (doneParts.length === 0) doneParts.push('没有需要同步的内容')
   }
+
+  const bulkOrder = direction === 'import' ? ['import', 'export'] : ['export', 'import']
+  const buttonLabel = state.busy
+    ? '同步中…'
+    : pending === 0
+      ? '已是最新'
+      : reversed.length > 0 && !armed
+        ? `同步（${pending} 项）`
+        : reversed.length > 0
+          ? `确认反向同步（${pending} 项）`
+          : `同步（${pending} 项）`
 
   return portalToBody(
     h(
@@ -121,19 +254,61 @@ export function SyncDialogHost() {
       h(
         'div',
         { className: 'sm-sync-box', onClick: (event) => event.stopPropagation() },
-        h('div', { className: 'smt-modal-title' }, `同步「${request.title || '会话'}」`),
-        plan ? h('div', { className: 'sm-sync-path', title: plan.scope.dir }, plan.scope.dir) : null,
-        state.loading ? h('div', { className: 'sm-sync-note' }, '正在比对本地日志与导出包…') : null,
-        state.error ? h('div', { className: 'sm-sync-error' }, state.error) : null,
-        summary
+        h(
+          'div',
+          { className: 'sm-sync-top' },
+          h('div', { className: 'smt-modal-title' }, `同步「${request.title || '会话'}」`),
+          h('div', { className: 'sm-sync-path', title: plan ? plan.scope.dir : '' }, plan ? plan.scope.dir : ''),
+        ),
+        plan
           ? h(
               'div',
-              { className: 'sm-sync-summary' },
-              `一致 ${summary.same} · 本地较新 ${summary.localNewer} · 包较新 ${summary.packageNewer} · 仅本地 ${summary.localOnly} · 仅包 ${summary.packageOnly}${summary.conflict > 0 ? ` · 内容不同 ${summary.conflict}` : ''}`,
+              { className: 'sm-sync-bar' },
+              h('span', { className: 'sm-sync-dir' }, '方向 ', h('strong', null, DIRECTION_LABEL[direction] || direction)),
+              h('span', { className: 'sm-sync-spacer' }),
+              h(
+                'span',
+                { className: 'sm-sync-bulk' },
+                h('span', { className: 'sm-sync-note' }, '全部'),
+                ...bulkOrder.map((action) =>
+                  h(
+                    'button',
+                    {
+                      key: action,
+                      className: 'sm-sync-chip',
+                      type: 'button',
+                      'data-tone': ACTION_TONE[action],
+                      disabled: state.busy,
+                      onClick: () => setAll(action),
+                    },
+                    ACTION_LABEL[action],
+                  ),
+                ),
+              ),
             )
           : null,
-        plan && plan.entries.length > 0
-          ? h('div', { className: 'sm-sync-list' }, ...plan.entries.map(rowElement))
+        reversed.length > 0
+          ? h(
+              'div',
+              { className: 'sm-sync-warn' },
+              `${reversed.length} 项与判断方向相反${armed ? '，再点一次「确认反向同步」执行' : '，执行前需要再确认一次'}`,
+            )
+          : null,
+        state.loading ? h('div', { className: 'sm-sync-note' }, '正在比对本地日志与导出包…') : null,
+        state.error ? h('div', { className: 'sm-sync-error' }, state.error) : null,
+        plan && rows.length > 0
+          ? h(
+              'div',
+              { className: 'sm-sync-list' },
+              ...rows.map((entry) =>
+                h(
+                  'div',
+                  { className: 'sm-sync-entry', key: entry.sessionId },
+                  actionCard(entry, actionOf(entry), toneOf(entry, actionOf(entry)), state.busy, pick),
+                  childRows(entry, overrides, state.busy, pick),
+                ),
+              ),
+            )
           : plan
             ? h('div', { className: 'sm-sync-note' }, '这个范围里还没有可同步的会话或包。')
             : null,
@@ -147,17 +322,18 @@ export function SyncDialogHost() {
         h(
           'div',
           { className: 'sm-sync-actions' },
-          h('div', { className: 'sm-sync-note' }, '覆盖本地前会把旧日志备份到 SessionsExport/backup；正在查看的会话会被关闭。'),
-          h('span', { className: 'sm-spacer' }),
+          h('span', { className: 'sm-sync-spacer' }),
+          h('button', { className: 'sm-btn', type: 'button', 'data-kind': 'ghost', disabled: state.busy, onClick: close }, result ? '关闭' : '取消'),
           h(
             'button',
-            { className: 'sm-btn', type: 'button', 'data-kind': 'ghost', disabled: state.busy, onClick: close },
-            result ? '关闭' : '取消',
-          ),
-          h(
-            'button',
-            { className: 'sm-btn', type: 'button', disabled: state.busy || state.loading || !plan || pending === 0, onClick: run },
-            state.busy ? '同步中…' : pending === 0 ? '已是最新' : `同步（${pending}）`,
+            {
+              className: 'sm-btn',
+              type: 'button',
+              'data-kind': reversed.length > 0 && armed ? 'danger' : undefined,
+              disabled: state.busy || state.loading || !plan || pending === 0,
+              onClick: run,
+            },
+            buttonLabel,
           ),
         ),
       ),

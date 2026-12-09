@@ -125,7 +125,6 @@ function handleAction(webCtx, registry) {
       if (body.action === 'delete') {
         const data = await executeCapability(registry.get('lifecycle.delete'), webCtx, {
           ids,
-          backup: body.backup !== false,
         })
         return sendJson(response, 200, { ok: true, data })
       }
@@ -156,7 +155,6 @@ function handleAction(webCtx, registry) {
       if (body.action === 'gc-clean') {
         const data = await executeCapability(registry.get('maintenance.gc-clean'), webCtx, {
           ids,
-          backup: body.backup !== false,
         })
         return sendJson(response, 200, { ok: true, data })
       }
@@ -370,7 +368,7 @@ function handleSyncPlan(webCtx, registry) {
   }
 }
 
-/** POST 执行同步：{workspaceId, nodeId?, sessionId?} */
+/** POST 执行同步：{workspaceId, nodeId?, sessionId?, overrides?} */
 function handleSyncApply(webCtx, registry) {
   return async (request, response) => {
     if (!trusted(request)) return deny(response)
@@ -382,6 +380,7 @@ function handleSyncApply(webCtx, registry) {
         workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : '',
         nodeId: typeof body.nodeId === 'string' ? body.nodeId : '',
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+        overrides: body.overrides && typeof body.overrides === 'object' && !Array.isArray(body.overrides) ? body.overrides : {},
       })
       return sendJson(response, 200, { ok: true, data })
     } catch (error) {

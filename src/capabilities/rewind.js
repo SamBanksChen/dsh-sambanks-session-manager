@@ -3,17 +3,16 @@
  *
  * 两条路径：
  *   - fork：保留源会话，新会话的 parentSession = 源 id；
- *   - replace：先建好新会话，再备份/删除源会话，新会话顶替源的位置（新 id）。
+ *   - replace：先建好新会话，再删掉源会话（原始字节只放内存，失败时写回），新会话顶替源的位置（新 id）。
  *
  * 不碰 DSH 私有表。活会话删除后旧 agent 仍会留在 ctx.agents（0.10.6 实测），
  * 因此 replace 不能复用源 id；这是文档里写明的已知限制。
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseLog } from '../kernel/codec.js'
-import { exportDir, exportFileName, shortId } from '../kernel/paths.js'
 import { computeCut } from '../kernel/seed.js'
 import {
   branchChildren, buildRewindSeed, closedTurns, countPriorRewinds, findTargetByMessageId,
@@ -171,34 +170,20 @@ async function removeChildPlacement(ctx, sessionId, workspace) {
   }
 }
 
-async function backupOld(ctx, id, header, title) {
+/**
+ * 取源会话原始字节，只放内存：replace 失败时用它把旧会话写回去。
+ * 不落盘（删除就是删除，备份是用户显式「导出」的事）。
+ */
+async function snapshotOld(ctx, id) {
   const transcript = await readTranscript(ctx, id)
   if (!transcript) throw new Error('找不到旧日志，已停止回溯')
-  const cwd = typeof header.cwd === 'string' && header.cwd.length > 0 ? header.cwd : process.cwd()
-  const dir = exportDir(cwd)
-  await mkdir(dir, { recursive: true })
-  const name = exportFileName(title || '', id, header.createdAt)
-  let target = join(dir, name)
-  if (await fileExists(target)) {
-    target = join(dir, name.replace(/\.jsonl\.zstd$/, '') + `-${shortId(id)}.jsonl.zstd`)
-  }
-  await writeFile(target, transcript.buffer)
-  return target
+  return transcript.buffer
 }
 
-async function fileExists(path) {
-  try {
-    await stat(path)
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function restoreOld(ctx, backupFile, id, placement) {
+async function restoreOld(ctx, buffer, id, placement) {
   const persistence = requireService(ctx, 'sessionPersistence')
-  const parsed = parseLog(await readFile(backupFile))
-  if (parsed.header.id !== id) throw new Error('备份头行 id 不匹配')
+  const parsed = parseLog(buffer)
+  if (parsed.header.id !== id) throw new Error('快照头行 id 不匹配')
   if (!(await persistence.stat(id).catch(() => undefined))) {
     const header = { ...parsed.header }
     delete header.type
@@ -345,7 +330,7 @@ async function applyRewind(ctx, args) {
   const placement = await placementOf(ctx, id)
   const agents = requireService(ctx, 'agents')
   let child
-  let backupFile = null
+  let snapshot = null
   try {
     child = await agents.create({
       sessionId: newId,
@@ -381,9 +366,8 @@ async function applyRewind(ctx, args) {
     }
 
     if (mode === 'replace') {
-      backupFile = await backupOld(ctx, id, record.header, title)
+      snapshot = await snapshotOld(ctx, id)
       await deleteSession(ctx, id, {
-        backup: false,
         fallbackCwd: typeof record.header.cwd === 'string' ? record.header.cwd : process.cwd(),
         header: record.header,
         op: 'rewind',
@@ -408,7 +392,6 @@ async function applyRewind(ctx, args) {
       targetTurn: target.turn,
       count,
       removedTurns,
-      backupFile,
       deferred: args.defer === true,
     })
     return {
@@ -417,7 +400,6 @@ async function applyRewind(ctx, args) {
       mode,
       count,
       removedTurns,
-      backupFile,
       warnings,
       ...(args.defer === true ? { draftText: text } : {}),
       hasAttachments,
@@ -438,9 +420,9 @@ async function applyRewind(ctx, args) {
         const persistence = requireService(ctx, 'sessionPersistence')
         const missing = !(await persistence.stat(id).catch(() => undefined))
         if (missing) {
-          const backup = backupFile || await backupOld(ctx, id, record.header, title).catch(() => null)
-          if (backup) {
-            await restoreOld(ctx, backup, id, placement)
+          const bytes = snapshot || (await snapshotOld(ctx, id).catch(() => null))
+          if (bytes) {
+            await restoreOld(ctx, bytes, id, placement)
             restored = true
           }
         } else {
@@ -533,7 +515,7 @@ export function rewindCapabilities() {
       id: 'rewind.apply',
       toolName: 'rewind',
       description:
-        '回溯到某轮之前：mode=replace 备份并删除源会话，新 id 顶替；mode=fork 保留源会话，新 id 分叉。defer=true 只建分支并把文本留在输入框，不自动发送。',
+        '回溯到某轮之前：mode=replace 删除源会话（不留备份，原始字节只在内存里、失败时写回），新 id 顶替；mode=fork 保留源会话，新 id 分叉。defer=true 只建分支并把文本留在输入框，不自动发送。',
       parameters: {
         type: 'object',
         properties: {

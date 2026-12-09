@@ -56,6 +56,9 @@ export const repairing = new Set()
 /** 当前主视图会话；右键菜单在 React 树外触发，用 ref 取最新值。 */
 export const currentSessionRef = { id: '' }
 
+/** 插件 ctx：右键菜单 / 设置页在 React 树外拿不到 props，用它去取客户端服务。 */
+export const pluginContext = { ctx: null }
+
 /**
  * 请求确认；万一弹窗宿主不在线（插件刚被替换），退回系统 confirm，
  * 保证「删除」永远不会静默失败。

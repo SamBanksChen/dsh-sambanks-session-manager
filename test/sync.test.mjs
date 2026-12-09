@@ -1,15 +1,15 @@
 /**
- * 同步测试：包命名、计划状态（一致 / 本地较新 / 包较新 / 仅本地 / 仅包）与执行方向。
+ * 同步测试：包命名、按事件前缀判方向（本地较新 / 包较新 / 冲突）、
+ * 需人决定的动作（仅包）、执行（写包 / 导回 / 删包）与子会话跟随。
  * 用假服务 + 临时目录，不碰真实会话与 profile。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { createRegistry, executeCapability } from '../src/capabilities/registry.js'
-import { importCapabilities } from '../src/capabilities/import.js'
 import { syncCapabilities } from '../src/capabilities/sync.js'
 import { encodeLog } from '../src/kernel/codec.js'
 import { syncFileName, shortId } from '../src/kernel/paths.js'
@@ -88,8 +88,11 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
           path: workspacePath,
           sessionIds: headers.map((header) => header.id),
           attachSession: async () => {},
+          detachSession: async () => {},
         },
       ],
+      unarchiveSession: async () => {},
+      unpinSession: async () => {},
     },
     agents: { get: () => undefined },
     sessions: { get: () => undefined },
@@ -100,24 +103,64 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
   }
 }
 
-async function writeLog(dir, header, events, mtimeMs) {
+async function writeLog(root, header, events) {
+  const dir = join(root, 'sessions', 'p1', header.id)
   await mkdir(dir, { recursive: true })
   const file = join(dir, 'session.v4.jsonl.zstd')
   await writeFile(file, encodeLog(header, events))
-  if (typeof mtimeMs === 'number') {
-    const at = new Date(mtimeMs / 1000)
-    await utimes(file, at, at)
-  }
   return file
 }
 
-async function writePackage(file, header, events, mtimeMs) {
+async function writePackage(file, header, events) {
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, encodeLog({ ...header, cwd: undefined }, events))
-  if (typeof mtimeMs === 'number') {
-    const at = new Date(mtimeMs / 1000)
-    await utimes(file, at, at)
+}
+
+async function makeScene(prefix, { local = [], packages = [], tree = true } = {}) {
+  const base = join(process.cwd(), '.build', 'tmp')
+  await mkdir(base, { recursive: true })
+  const home = await mkdtemp(join(base, `${prefix}-home-`))
+  const workspacePath = await mkdtemp(join(base, `${prefix}-ws-`))
+  process.env.DSH_HOME = home
+
+  const logs = new Map()
+  const created = []
+  const headerList = []
+  for (const item of local) {
+    const file = await writeLog(home, item.header, item.events)
+    logs.set(item.header.id, file)
+    headerList.push(item.header)
+    item.written = file
   }
+  const exportRoot = join(workspacePath, 'SessionsExport')
+  for (const item of packages) {
+    item.file = join(exportRoot, item.folder || 'A', syncFileName(item.title || '', item.header.id, { subagent: item.header.origin === 'subagent' }))
+    await writePackage(item.file, item.header, item.events)
+  }
+  if (tree) {
+    await writeStore({
+      schemaVersion: 1,
+      trees: {
+        'ws-1': {
+          version: 1,
+          updatedAt: 0,
+          nodes: [
+            {
+              id: 'folder-a',
+              type: 'folder',
+              title: 'A',
+              collapsed: false,
+              children: local.map((item) => ({ id: `node-${item.header.id}`, type: 'session', sessionId: item.header.id })),
+            },
+          ],
+        },
+      },
+    })
+  }
+  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList })
+  const registry = createRegistry()
+  for (const capability of syncCapabilities()) registry.register(capability)
+  return { home, workspacePath, exportRoot, logs, created, ctx, registry }
 }
 
 test('同步包命名：标题 + id8，空标题回退 id8 / 子会话', () => {
@@ -131,214 +174,217 @@ test('同步包命名：标题 + id8，空标题回退 id8 / 子会话', () => {
   )
 })
 
-test('同步计划：按 id 配对、hash/mtime 判新旧、含子会话与仅包', async () => {
-  const base = join(process.cwd(), '.build', 'tmp')
-  await mkdir(base, { recursive: true })
-  const home = await mkdtemp(join(base, 'sync-home-'))
-  const workspacePath = await mkdtemp(join(base, 'sync-ws-'))
-  process.env.DSH_HOME = home
-
-  const old = Date.parse('2026-12-01T00:00:00Z')
-  const newer = Date.parse('2026-12-08T00:00:00Z')
-  const logs = new Map()
-  const local1 = await writeLog(join(home, 'sessions', 'p1', h1.id), h1, [event(0, 'user/message', { text: 'new local' })], newer)
-  const local1sub = await writeLog(join(home, 'sessions', 'p1', h1sub.id), h1sub, [event(0, 'user/message', { text: 'sub' })], newer)
-  const local2 = await writeLog(join(home, 'sessions', 'p1', h2.id), h2, [event(0, 'user/message', { text: 'local only' })], newer)
-  logs.set(h1.id, local1)
-  logs.set(h1sub.id, local1sub)
-  logs.set(h2.id, local2)
-
-  const exportRoot = join(workspacePath, 'SessionsExport')
-  // 包比本地旧：本地较新 → 下次同步导出。
-  await writePackage(join(exportRoot, 'A', 'old-name.jsonl.zstd'), h1, [event(0, 'user/message', { text: 'old package' })], old)
-  // 子会话包也比本地旧。
-  await writePackage(join(exportRoot, 'A', 'sub-old.jsonl.zstd'), h1sub, [event(0, 'user/message', { text: 'sub old' })], old)
-  // 只存在于包里的会话。
-  await writePackage(join(exportRoot, 'A', 'restored.jsonl.zstd'), h3, [event(0, 'user/message', { text: 'from package' })], newer)
-
-  await writeStore({
-    schemaVersion: 1,
-    trees: {
-      'ws-1': {
-        version: 1,
-        updatedAt: 0,
-        nodes: [
-          {
-            id: 'folder-a',
-            type: 'folder',
-            title: 'A',
-            collapsed: false,
-            children: [
-              { id: `node-${h1.id}`, type: 'session', sessionId: h1.id },
-              { id: `node-${h2.id}`, type: 'session', sessionId: h2.id },
-            ],
-          },
-        ],
-      },
-    },
+test('同步计划：事件前缀判方向（本地较新 / 包较新 / 仅本地 / 仅包）', async () => {
+  const scene = await makeScene('sync-prefix', {
+    local: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' }), event(1, 'assistant/message', { text: 'b' })] },
+      { header: h2, events: [event(0, 'user/message', { text: 'only local' })] },
+    ],
+    packages: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' })] },
+      { header: h3, events: [event(0, 'user/message', { text: 'only package' })] },
+    ],
   })
-
-  const ctx = fakeContext({ root: home, workspacePath, logs, created: [] })
-  const registry = createRegistry()
-  for (const capability of syncCapabilities()) registry.register(capability)
-  const plan = await executeCapability(registry.get('backup.sync-plan'), ctx, {
-    workspaceId: 'ws-1',
-    nodeId: 'folder-a',
-  })
-
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { workspaceId: 'ws-1', nodeId: 'folder-a' })
   const byId = new Map(plan.entries.map((entry) => [entry.sessionId, entry]))
-  assert.equal(byId.get(h1.id).status, 'local-newer')
-  assert.equal(byId.get(h1.id).children.length, 1, '应包含子智能体')
-  assert.equal(byId.get(h1.id).children[0].status, 'local-newer')
-  assert.equal(byId.get(h2.id).status, 'local-only')
-  assert.equal(byId.get(h3.id).status, 'package-only')
-  assert.equal(plan.summary.localNewer >= 1, true)
-  assert.equal(plan.summary.localOnly, 1)
-  assert.equal(plan.summary.packageOnly, 1)
-  assert.equal(plan.summary.subagents, 1)
+
+  const localNewer = byId.get(h1.id)
+  assert.equal(localNewer.status, 'local-newer', '包内容是本地前缀 → 本地较新')
+  assert.equal(localNewer.action, 'export')
+  assert.deepEqual(localNewer.actions.map((option) => option.action), ['export', 'import'], '写包，也可以反向用包覆盖')
+
+  const localOnly = byId.get(h2.id)
+  assert.equal(localOnly.status, 'local-only')
+  assert.equal(localOnly.action, 'export')
+
+  assert.deepEqual(localOnly.actions.map((option) => option.action), ['export', 'import'], '仅本地：写包；导回按钮保留但不可用')
+  assert.equal(localOnly.actions[1].noop, true, '包里没有这个会话 → 导回可选但不执行')
+  const packageOnly = byId.get(h3.id)
+  assert.equal(packageOnly.status, 'package-only')
+  assert.equal(packageOnly.action, 'drop-package', '整体方向是写包 → 仅包项按过期处理')
+  assert.deepEqual(packageOnly.actions.map((option) => option.action), ['drop-package', 'import'], '仅包：默认删包，可反向导回')
+
+  assert.equal(plan.summary.direction, 'export', '有一个本地较新的项，整体方向就是写包')
+  assert.equal(plan.summary.actions.export, 2)
+  assert.equal(plan.summary.actions['drop-package'], 1)
+  assert.equal(plan.summary.decision, 2, '仅包和冲突能反向；仅本地只有写包')
 })
 
-test('同步执行：包较新时覆盖本地、先备份旧日志，且之后判为一致', async () => {
-  const base = join(process.cwd(), '.build', 'tmp')
-  await mkdir(base, { recursive: true })
-  const home = await mkdtemp(join(base, 'sync-overwrite-home-'))
-  const workspacePath = await mkdtemp(join(base, 'sync-overwrite-ws-'))
-  process.env.DSH_HOME = home
-
-  const old = Date.parse('2026-12-01T00:00:00Z')
-  const newer = Date.parse('2026-12-08T00:00:00Z')
-  const logs = new Map()
-  const created = []
-  const local2 = await writeLog(join(home, 'sessions', 'p1', h2.id), h2, [event(0, 'user/message', { text: 'old local' })], old)
-  logs.set(h2.id, local2)
-
-  const exportRoot = join(workspacePath, 'SessionsExport')
-  const packageFile = join(exportRoot, 'A', 'newer.jsonl.zstd')
-  await writePackage(packageFile, h2, [event(0, 'user/message', { text: 'new package' })], newer)
-  assert.ok(packageFile)
-
-  await writeStore({
-    schemaVersion: 1,
-    trees: {
-      'ws-1': {
-        version: 1,
-        updatedAt: 0,
-        nodes: [
-          {
-            id: 'folder-a',
-            type: 'folder',
-            title: 'A',
-            collapsed: false,
-            children: [{ id: `node-${h2.id}`, type: 'session', sessionId: h2.id }],
-          },
-        ],
-      },
-    },
+test('同步计划：包在本地之后追加 → 包较新（导回）；两侧互不为前缀 → 冲突', async () => {
+  const scene = await makeScene('sync-newer', {
+    local: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' })] },
+      { header: h2, events: [event(0, 'user/message', { text: 'left' })] },
+    ],
+    packages: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' }), event(1, 'assistant/message', { text: 'b' })] },
+      { header: h2, events: [event(0, 'user/message', { text: 'right' })] },
+    ],
   })
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { workspaceId: 'ws-1', nodeId: 'folder-a' })
+  const byId = new Map(plan.entries.map((entry) => [entry.sessionId, entry]))
 
-  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList: [h2] })
-  const registry = createRegistry()
-  for (const capability of syncCapabilities()) registry.register(capability)
+  const packageNewer = byId.get(h1.id)
+  assert.equal(packageNewer.status, 'package-newer', '本地内容是包前缀 → 包较新')
+  assert.equal(packageNewer.action, 'import')
+  assert.deepEqual(packageNewer.actions.map((option) => option.action), ['import', 'export'], '导回，可反向写包')
 
-  const result = await executeCapability(registry.get('backup.sync-apply'), ctx, {
-    workspaceId: 'ws-1',
-    nodeId: 'folder-a',
-  })
-  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
-  assert.equal(result.imported.length, 1)
-  assert.equal(result.imported[0].overwritten, true)
-  assert.equal(created.includes(h2.id), true)
-
-  const backupFiles = await readFile(join(workspacePath, 'SessionsExport', 'backup', `${shortId(h2.id)}.jsonl.zstd`)).catch(() => null)
-  assert.ok(backupFiles, '覆盖前应把旧日志备份到 SessionsExport/backup')
-
-  const plan = await executeCapability(registry.get('backup.sync-plan'), ctx, {
-    workspaceId: 'ws-1',
-    nodeId: 'folder-a',
-  })
-  assert.equal(plan.entries[0].status, 'same', '导入后内容一致，不应再来回同步')
-  assert.equal(plan.summary.pending, 0)
+  const conflict = byId.get(h2.id)
+  assert.equal(conflict.status, 'conflict', '两侧都改过 → 冲突')
+  assert.equal(conflict.action, 'import', '整体方向是导回，冲突项跟着导回')
+  assert.deepEqual(conflict.actions.map((option) => option.action), ['import', 'export'], '冲突跟着整体方向排')
+  assert.equal(plan.summary.direction, 'import', '只有包较新的项 → 整体方向导回')
 })
 
-test('单文件导入：保留 id/谱系并挂回工作区（GUI 导入仍可用）', async () => {
-  const base = join(process.cwd(), '.build', 'tmp')
-  await mkdir(base, { recursive: true })
-  const home = await mkdtemp(join(base, 'import-home-'))
-  const workspacePath = await mkdtemp(join(base, 'import-ws-'))
-  process.env.DSH_HOME = home
-
-  const sourceDir = await mkdtemp(join(base, 'import-src-'))
-  const source = join(sourceDir, 'incoming.jsonl.zstd')
-  await writeFile(source, encodeLog({ ...h1, cwd: workspacePath }, [event(0, 'user/message', { text: 'hello' })]))
-
-  const logs = new Map()
-  const created = []
-  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList: [] })
-  const registry = createRegistry()
-  for (const capability of importCapabilities()) registry.register(capability)
-  const result = await executeCapability(registry.get('backup.import'), ctx, {
-    path: source,
-    workspace: workspacePath,
+test('同步计划：只多出一个包、其它都一致 → 整体导回', async () => {
+  const scene = await makeScene('sync-one-new-package', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'same' })] }],
+    packages: [
+      { header: h2, events: [event(0, 'user/message', { text: 'same' })] },
+      { header: h3, events: [event(0, 'user/message', { text: 'new from other machine' })] },
+    ],
   })
-
-  assert.equal(result.importedCount, 1, JSON.stringify(result.failures, null, 2))
-  assert.equal(result.imported[0].id, h1.id, '应保留原 id')
-  assert.equal(created.includes(h1.id), true)
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { workspaceId: 'ws-1', nodeId: 'folder-a' })
+  assert.equal(plan.summary.direction, 'import', '没有本地较新的证据，只有新包 → 导回')
+  const entry = plan.entries.find((item) => item.sessionId === h3.id)
+  assert.equal(entry.action, 'import')
+  assert.equal(plan.entries.find((item) => item.sessionId === h2.id).status, 'same')
 })
 
-test('同步执行：本地较新写包并清旧包，仅包导回成会话', async () => {
-  const base = join(process.cwd(), '.build', 'tmp')
-  await mkdir(base, { recursive: true })
-  const home = await mkdtemp(join(base, 'sync-apply-home-'))
-  const workspacePath = await mkdtemp(join(base, 'sync-apply-ws-'))
-  process.env.DSH_HOME = home
-
-  const old = Date.parse('2026-12-01T00:00:00Z')
-  const newer = Date.parse('2026-12-08T00:00:00Z')
-  const logs = new Map()
-  const created = []
-  const local1 = await writeLog(join(home, 'sessions', 'p1', h1.id), h1, [event(0, 'user/message', { text: 'new local' })], newer)
-  logs.set(h1.id, local1)
-
-  const exportRoot = join(workspacePath, 'SessionsExport')
-  const stalePackage = join(exportRoot, 'A', 'old-name.jsonl.zstd')
-  await writePackage(stalePackage, h1, [event(0, 'user/message', { text: 'old package' })], old)
-  await writePackage(join(exportRoot, 'A', 'restored.jsonl.zstd'), h3, [event(0, 'user/message', { text: 'from package' })], newer)
-
-  await writeStore({
-    schemaVersion: 1,
-    trees: {
-      'ws-1': {
-        version: 1,
-        updatedAt: 0,
-        nodes: [
-          {
-            id: 'folder-a',
-            type: 'folder',
-            title: 'A',
-            collapsed: false,
-            children: [{ id: `node-${h1.id}`, type: 'session', sessionId: h1.id }],
-          },
-        ],
-      },
-    },
+test('同步执行：写包清旧包、仅包导回，且不再往 backup 里写东西', async () => {
+  const scene = await makeScene('sync-apply', {
+    local: [{ header: h1, events: [event(0, 'user/message', { text: 'a' }), event(1, 'assistant/message', { text: 'b' })] }],
+    packages: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' })] },
+      { header: h3, events: [event(0, 'user/message', { text: 'from package' })] },
+    ],
   })
+  // 改名/移动留下的旧包，导出时应收掉。
+  const stale = join(scene.exportRoot, 'A', 'old-name.jsonl.zstd')
+  await writePackage(stale, h1, [event(0, 'user/message', { text: 'a' })])
 
-  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList: [h1] })
-  const registry = createRegistry()
-  for (const capability of syncCapabilities()) registry.register(capability)
-  const result = await executeCapability(registry.get('backup.sync-apply'), ctx, {
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, {
     workspaceId: 'ws-1',
     nodeId: 'folder-a',
+    overrides: { [h3.id]: 'import' },
   })
-
   assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
   assert.equal(result.exported.length, 1)
-  assert.equal(result.imported.length, 1)
+  assert.equal(result.imported.length, 1, '手动把仅包项改成导回')
+  assert.equal(scene.created.includes(h3.id), true, '仅包会话应导回')
 
   const exportedFile = result.exported[0].file
   assert.ok(exportedFile.endsWith('11111111.jsonl.zstd'), `包名不对：${exportedFile}`)
-  assert.equal((await readFile(exportedFile)).equals(await readFile(local1)), true, '包应与本地日志逐字节一致')
-  await assert.rejects(() => stat(stalePackage), '改名前的旧包应被清理')
-  assert.equal(created.includes(h3.id), true, '仅包会话应导回')
+  assert.equal((await readFile(exportedFile)).equals(await readFile(scene.logs.get(h1.id))), true, '包应与本地日志逐字节一致')
+  await assert.rejects(() => stat(stale), '同名不同标题的旧包应被清理')
+
+  const backupNames = await readdir(join(scene.exportRoot, 'backup')).catch(() => [])
+  assert.deepEqual(backupNames, [], '不应再自动写 backup')
+})
+
+test('同步执行：选「删除包」就是真删，之后不再被导回', async () => {
+  const scene = await makeScene('sync-delete-package', {
+    local: [],
+    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'ghost' })] }],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, {
+    ...args,
+    overrides: { [h3.id]: 'drop-package' },
+  })
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.deletedPackages.length, 1)
+  assert.equal(result.imported.length, 0)
+  await assert.rejects(() => stat(join(scene.exportRoot, 'A', syncFileName('', h3.id))), '包应被真删')
+
+  const backupNames = await readdir(join(scene.exportRoot, 'backup')).catch(() => [])
+  assert.deepEqual(backupNames, [], '删包不应留备份')
+
+  const after = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(after.entries.some((entry) => entry.sessionId === h3.id), false)
+})
+
+test('子会话跟随父会话动作，不单独决策', async () => {
+  const scene = await makeScene('sync-children', {
+    local: [],
+    packages: [
+      { header: h1, events: [event(0, 'user/message', { text: 'parent' })] },
+      { header: h1sub, events: [event(0, 'user/message', { text: 'child' })] },
+    ],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  const entry = plan.entries.find((item) => item.sessionId === h1.id)
+  assert.ok(entry, '应有父会话条目')
+  assert.equal(entry.children.length, 1)
+  const child = entry.children[0]
+  assert.equal(child.sessionId, h1sub.id)
+  assert.equal(child.action, 'import', '默认跟随父会话')
+  assert.equal(child.followsParent, true)
+  assert.equal(child.overridesAllowed, undefined)
+
+  const chosen = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, {
+    ...args,
+    overrides: { [h1.id]: 'drop-package' },
+  })
+  const chosenEntry = chosen.entries.find((item) => item.sessionId === h1.id)
+  assert.equal(chosenEntry.action, 'drop-package')
+  assert.equal(chosenEntry.children[0].action, 'drop-package', '子会话跟着删包')
+
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, {
+    ...args,
+    overrides: { [h1.id]: 'drop-package' },
+  })
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.deletedPackages.length, 2, '父与子各一个包一起删')
+})
+
+test('单文件导入：保留 id 且删除同 id 旧会话时不连坐包（keepPackages）', async () => {
+  const scene = await makeScene('sync-import-keep', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'old' })] }],
+    packages: [{ header: h2, events: [event(0, 'user/message', { text: 'old' }), event(1, 'assistant/message', { text: 'new' })] }],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.imported.length, 1, '包较新 → 导回')
+  assert.ok(await stat(join(scene.exportRoot, 'A', syncFileName('', h2.id))), '导入用的包不该被删')
+
+  const after = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(after.entries.find((entry) => entry.sessionId === h2.id).status, 'same', '导回后应判一致')
+  assert.equal(after.summary.pending, 0)
+})
+
+test('删除会把同 id 的同步包一起删掉，不留备份', async () => {
+  const { deleteCapabilities } = await import('../src/capabilities/delete.js')
+  const scene = await makeScene('delete-with-package', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'x' })] }],
+    packages: [{ header: h2, events: [event(0, 'user/message', { text: 'x' })] }],
+  })
+  const pkgFile = join(scene.exportRoot, 'A', syncFileName('', h2.id))
+  assert.ok(await stat(pkgFile))
+
+  const registry = createRegistry()
+  for (const capability of deleteCapabilities()) registry.register(capability)
+  const result = await executeCapability(registry.get('lifecycle.delete'), scene.ctx, { ids: [h2.id] })
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.deleted[0].removedPackages.length, 1, JSON.stringify(result.deleted[0]))
+  await assert.rejects(() => stat(pkgFile), '同步包应一起删掉')
+  const backupNames = await readdir(join(scene.exportRoot, 'backup')).catch(() => [])
+  assert.deepEqual(backupNames, [], '不应写 backup')
+  assert.equal(shortId(h2.id).length, 8)
+})
+
+test('仅本地选「导回」：可以选中，但执行时什么都不做', async () => {
+  const scene = await makeScene('sync-noop', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' })] }],
+    packages: [],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a', overrides: { [h2.id]: 'import' } }
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures))
+  assert.equal(result.exported.length, 0, '选了导回就不写包')
+  assert.equal(result.imported.length, 0, '没有包可导回')
+  assert.equal(result.skipped.some((item) => item.id === h2.id), true, '这一项等于不动')
+  assert.ok(await stat(scene.logs.get(h2.id)), '本地会话必须还在')
 })

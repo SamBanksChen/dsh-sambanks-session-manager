@@ -6,20 +6,24 @@
  *   - `sessions` 是内存会话表，`sessionController.list()` 会把**内存里的活会话**
  *     也列出来，只删文件不会让它从侧栏消失；
  *   - Host 的 `api-session/removed` 由 `session/disposed` 触发。
- * 所以顺序是：定位（header → locate）→ 备份 → 删目录 → 从内存会话表卸载
+ * 所以顺序是：定位（header → locate）→ 删目录 → 从内存会话表卸载
  * （`sessions.liveEntryFor` + `sessions.detachEntered`，触发 disposed）→ 清理
- * 工作区记账/归档/投影缓存。只删文件不卸载，就是「提示成功但会话还在」。
+ * 工作区记账/归档/投影缓存/同步包。只删文件不卸载，就是「提示成功但会话还在」。
+ *
+ * 删除就是删除：不再自动留 `SessionsExport/backup/` 副本；会话在同步目录里的包
+ * 也一起删掉（否则下次同步会把「仅包」再导回来）。要留副本请显式「导出」。
  *
  * 不依赖 archive-manager 打到 registry 上的 deleteSession。
  */
 
-import { mkdir, rm, stat as fsStat, writeFile } from 'node:fs/promises'
+import { rm, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { optionalService, requireService } from '../domain/index.js'
 import { readStore, removeSessionNodes, setTreeOf, treeOf, withTreeLock, writeStore } from '../domain/tree.js'
 import { recordTransaction } from '../domain/journal.js'
-import { backupDir, exportFileName, projcacheFile } from '../kernel/paths.js'
-import { readTranscript } from './transcript.js'
+import { exportDir, projcacheFile, shortId } from '../kernel/paths.js'
+import { readdir, readFile } from 'node:fs/promises'
+import { parseLog } from '../kernel/codec.js'
 
 /** 会话日志文件名形态。 */
 const LOG_NAME = /^session(?:\.v[1-9][0-9]*)?\.jsonl(?:\.zstd)?$/
@@ -153,7 +157,7 @@ async function flushLiveSession(ctx, id) {
  * @param {{ flush?: boolean }} [options] flush=false 时不再刷盘（调用方已刷过）
  * @returns {Promise<boolean>} 是否确实卸载了一个活会话
  */
-async function detachLiveSession(ctx, id, options = {}) {
+export async function detachLiveSession(ctx, id, options = {}) {
   const sessions = optionalService(ctx, 'sessions')
   if (!sessions || typeof sessions.get !== 'function') return false
   const live = sessions.get(id)
@@ -174,10 +178,53 @@ async function detachLiveSession(ctx, id, options = {}) {
 }
 
 /**
+ * 删掉某会话在工作区 `SessionsExport/` 下的同步包（含子目录里的）。
+ * 先用 `-<id8>` 后缀粗筛，再读包内 header.id 确认，避免 id8 撞名误删；
+ * `backup/` 是用户显式导出的地方，不动。不留副本：删除就是删除。
+ * @param {string} id 会话 id
+ * @param {string} cwd 工作区目录
+ * @returns {Promise<string[]>} 被删掉的包路径
+ */
+async function removeSyncPackages(id, cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) return []
+  const root = exportDir(cwd)
+  const backup = join(root, 'backup')
+  const short = shortId(id)
+  const suffix = new RegExp(`(?:^|[-~])${short}\\.jsonl(?:\\.zstd|\\.zst)?$`, 'i')
+  const removed = []
+  const walk = async (dir) => {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (full !== backup) await walk(full)
+        continue
+      }
+      if (!entry.isFile() || !suffix.test(entry.name)) continue
+      try {
+        if (parseLog(await readFile(full)).header.id !== id) continue
+      } catch {
+        continue
+      }
+      await rm(full, { force: true }).catch(() => {})
+      removed.push(full)
+    }
+  }
+  await walk(root)
+  return removed
+}
+
+/**
  * 删一个会话（不再级联；级联在批量入口做）。
  * @param {object} ctx 插件上下文
  * @param {string} id 会话 id
- * @param {{ backup?: boolean, fallbackCwd?: string, title?: string, createdAt?: number, header?: object, record?: object }} [options]
+ * @param {{ fallbackCwd?: string, header?: object, record?: object, keepPlacement?: boolean, keepPackages?: boolean, op?: string }} [options]
  */
 export async function deleteSession(ctx, id, options = {}) {
   const persistence = requireService(ctx, 'sessionPersistence')
@@ -192,37 +239,10 @@ export async function deleteSession(ctx, id, options = {}) {
   const place = await locate(persistence, options.header ?? null, id)
   const live = Boolean(optionalService(ctx, 'sessions')?.get?.(id))
 
-  // 先刷盘，再备份/删除；避免删完后 flush 又把日志写回来。
+  // 先刷盘再删；避免删完后 flush 又把日志写回来。
   if (live) await flushLiveSession(ctx, id)
 
-  // 1. 备份（文件优先，活会话没有文件时从内存编码）。
-  let backupFile = null
-  if (options.backup !== false) {
-    const cwd = typeof options.fallbackCwd === 'string' && options.fallbackCwd.length > 0 ? options.fallbackCwd : process.cwd()
-    try {
-      const transcript = await readTranscript(ctx, id)
-      if (transcript) {
-        const dir = backupDir(cwd)
-        await mkdir(dir, { recursive: true })
-        const name = exportFileName(options.title || '', id, options.createdAt)
-        let target = join(dir, name)
-        if (await pathExists(target)) {
-          target = join(dir, name.replace(/\.jsonl\.zstd$/, '') + `-${String(id).replace(/^session-/, '').slice(0, 8)}.jsonl.zstd`)
-        }
-        await writeFile(target, transcript.buffer)
-        backupFile = target
-      } else if (live) {
-        throw new Error('找不到日志文件，也没有可取的内存事件')
-      }
-    } catch (error) {
-      // 有可丢的内容（活会话或真实文件）时停止删除，避免「删了但没备份」；
-      // 冷会话没有可备份内容时继续清理残留。
-      const hadFile = place.file ? await pathExists(place.file) : false
-      if (live || hadFile) throw new Error(`备份失败，已停止删除：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-
-  // 2. 删磁盘工件。文件被活句柄占用时先卸载再重试一次。
+  // 1. 删磁盘工件。文件被活句柄占用时先卸载再重试一次。
   const existed = place.dir ? await pathExists(place.dir) : place.file ? await pathExists(place.file) : false
   let detached = false
   const removeArtifact = async () => {
@@ -242,12 +262,12 @@ export async function deleteSession(ctx, id, options = {}) {
     }
   }
 
-  // 3. 卸载活会话（上面没卸载过的话）。这是侧栏立即消失的关键。
+  // 2. 卸载活会话（上面没卸载过的话）。这是侧栏立即消失的关键。
   if (live && !detached) {
     detached = await detachLiveSession(ctx, id, { flush: false })
   }
 
-  // 4. 复核：磁盘上不能还有工件；stat 仍返回带 location 的快照也算失败。
+  // 3. 复核：磁盘上不能还有工件；stat 仍返回带 location 的快照也算失败。
   if (place.dir && (await pathExists(place.dir))) {
     throw new Error(`删除后会话目录仍然存在：${place.dir}`)
   }
@@ -270,7 +290,7 @@ export async function deleteSession(ctx, id, options = {}) {
     if (error instanceof Error && error.message.startsWith('删除后会话仍在持久化中')) throw error
   }
 
-  // 5. 工作区记账、归档/置顶集合。同 id 重建时保留位置，由调用方接管。
+  // 4. 工作区记账、归档/置顶集合。同 id 重建时保留位置，由调用方接管。
   if (options.keepPlacement !== true && registry && typeof registry.list === 'function') {
     for (const workspace of registry.list() || []) {
       const listed = Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(id)
@@ -291,7 +311,7 @@ export async function deleteSession(ctx, id, options = {}) {
     }
   }
 
-  // 6. 从所有工作区会话树里移除该会话节点，避免留下点不开的幽灵节点。
+  // 5. 从所有工作区会话树里移除该会话节点，避免留下点不开的幽灵节点。
   //    同 id 重建时保留节点，等新会话写入后继续复用。
   if (options.keepPlacement !== true) {
     try {
@@ -312,7 +332,7 @@ export async function deleteSession(ctx, id, options = {}) {
     }
   }
 
-  // 7. 投影缓存。
+  // 6. 投影缓存。
   const projectionCache = optionalService(ctx, 'sessionProjectionCache')
   if (projectionCache && typeof projectionCache.requireTable === 'function') {
     try {
@@ -323,7 +343,18 @@ export async function deleteSession(ctx, id, options = {}) {
   }
   await rm(projcacheFile(id), { force: true }).catch(() => {})
 
-  // 7. 冷会话没有 disposed 事件，直接通知客户端移除行。
+  // 7. 同步包：删掉这个会话在 SessionsExport 里的包，否则下次同步会把它当「仅包」导回来。
+  const workspaceCwd =
+    typeof options.fallbackCwd === 'string' && options.fallbackCwd.length > 0
+      ? options.fallbackCwd
+      : place.header && typeof place.header.cwd === 'string' && place.header.cwd.length > 0
+        ? place.header.cwd
+        : typeof options.header === 'object' && options.header && typeof options.header.cwd === 'string' && options.header.cwd.length > 0
+          ? options.header.cwd
+          : process.cwd()
+  const removedPackages = options.keepPackages === true ? [] : await removeSyncPackages(id, workspaceCwd)
+
+  // 8. 冷会话没有 disposed 事件，直接通知客户端移除行。
   if (!detached) {
     try {
       ctx.emit('api-session/removed', id)
@@ -335,12 +366,12 @@ export async function deleteSession(ctx, id, options = {}) {
   await recordTransaction({
     op: typeof options.op === 'string' && options.op.length > 0 ? options.op : 'delete',
     id,
-    backupFile,
     detached,
     removed: existed || detached,
+    ...(removedPackages.length > 0 ? { syncPackages: removedPackages } : {}),
     ...(options.keepPlacement === true ? { keepPlacement: true } : {}),
   })
-  return { id, backupFile, removed: existed || detached, detached }
+  return { id, removed: existed || detached, detached, removedPackages }
 }
 
 /**
@@ -352,12 +383,11 @@ export function deleteCapabilities() {
       id: 'lifecycle.delete',
       toolName: 'delete',
       description:
-        '删除会话（默认先备份原始日志到 SessionsExport/backup/）；子代理会话随上级一起删除。运行中的会话拒绝删除。ids 支持多个。',
+        '删除会话；子代理会话随上级一起删除，同步目录里对应的包也一起删掉（不留备份）。运行中的会话拒绝删除。ids 支持多个。',
       parameters: {
         type: 'object',
         properties: {
           ids: { type: 'array', items: { type: 'string' }, description: '要删除的会话 id（完整 id 或唯一前缀）' },
-          backup: { type: 'boolean', description: '是否先备份，默认 true' },
         },
         required: ['ids'],
         additionalProperties: false,
@@ -386,10 +416,7 @@ export function deleteCapabilities() {
           const entry = byId.get(id)
           try {
             const result = await deleteSession(ctx, id, {
-              backup: args.backup !== false,
               fallbackCwd: entry && entry.header && entry.header.cwd ? entry.header.cwd : process.cwd(),
-              title: '',
-              createdAt: entry ? entry.header.createdAt : undefined,
               header: entry ? entry.header : null,
               record: entry ? entry.record : null,
             })
