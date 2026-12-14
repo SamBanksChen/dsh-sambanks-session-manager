@@ -10,8 +10,10 @@
  * （`sessions.liveEntryFor` + `sessions.detachEntered`，触发 disposed）→ 清理
  * 工作区记账/归档/投影缓存/同步包。只删文件不卸载，就是「提示成功但会话还在」。
  *
- * 删除就是删除：不再自动留 `SessionsExport/backup/` 副本；会话在同步目录里的包
- * 也一起删掉（否则下次同步会把「仅包」再导回来）。要留副本请显式「导出」。
+ * 删除就是删除：不再自动留 `SessionsExport/backup/` 副本。**同步目录里的包不连坐**——
+ * 那是用户同步留下的备份，删会话不动它（下次同步会以「仅包」出现，是保留还是用
+ * 同步面板的「删包」清掉，由用户当场决定）。唯一例外是会改写日志的回溯路径：
+ * 截断后的日志和旧包对不上，那些路径显式传 `keepPackages: false` 顺手清掉。
  *
  * 不依赖 archive-manager 打到 registry 上的 deleteSession。
  */
@@ -27,6 +29,23 @@ import { parseLog } from '../kernel/codec.js'
 
 /** 会话日志文件名形态。 */
 const LOG_NAME = /^session(?:\.v[1-9][0-9]*)?\.jsonl(?:\.zstd)?$/
+
+/**
+ * 清掉会话的投影缓存文件。
+ *
+ * 缓存服务订阅了 `session/disposed`（卸载活会话时触发）并在那里 `flushSoft` 写回一份，
+ * 这次写回可能落在这行删除之后；所以删两次：立刻一次，250 ms 后再兜一次。
+ *
+ * @param {string} id 会话 id
+ */
+export async function dropProjectionCache(id) {
+  const file = projcacheFile(id)
+  await rm(file, { force: true }).catch(() => {})
+  const timer = setTimeout(() => {
+    void rm(file, { force: true }).catch(() => {})
+  }, 250)
+  if (typeof timer.unref === 'function') timer.unref()
+}
 
 /**
  * 取会话在磁盘上的工件位置。
@@ -180,7 +199,10 @@ export async function detachLiveSession(ctx, id, options = {}) {
 /**
  * 删掉某会话在工作区 `SessionsExport/` 下的同步包（含子目录里的）。
  * 先用 `-<id8>` 后缀粗筛，再读包内 header.id 确认，避免 id8 撞名误删；
- * `backup/` 是用户显式导出的地方，不动。不留副本：删除就是删除。
+ * `backup/` 是用户显式导出的地方，不动。
+ *
+ * 默认**不调用**（删会话不连坐备份）；只有回溯这类改写了日志、旧包已经对不上
+ * 的路径才传 `keepPackages: false` 调一次。
  * @param {string} id 会话 id
  * @param {string} cwd 工作区目录
  * @returns {Promise<string[]>} 被删掉的包路径
@@ -225,6 +247,8 @@ async function removeSyncPackages(id, cwd) {
  * @param {object} ctx 插件上下文
  * @param {string} id 会话 id
  * @param {{ fallbackCwd?: string, header?: object, record?: object, keepPlacement?: boolean, keepPackages?: boolean, op?: string }} [options]
+ *   keepPackages：默认 `true`（保留 `SessionsExport/` 里的同步包）；传 `false` 才顺手删包，
+ *   只给回溯这种改写了日志的路径用。
  */
 export async function deleteSession(ctx, id, options = {}) {
   const persistence = requireService(ctx, 'sessionPersistence')
@@ -333,17 +357,14 @@ export async function deleteSession(ctx, id, options = {}) {
   }
 
   // 6. 投影缓存。
-  const projectionCache = optionalService(ctx, 'sessionProjectionCache')
-  if (projectionCache && typeof projectionCache.requireTable === 'function') {
-    try {
-      await projectionCache.requireTable().delete(id)
-    } catch {
-      // 服务内部接口不可用时退回文件清理。
-    }
-  }
-  await rm(projcacheFile(id), { force: true }).catch(() => {})
+  //    DSH 0.3 的 `sessionProjectionCache` 只提供 write / checkpointRowsFor /
+  //    checkpointRowsForHeader，没有删除接口（旧版的 requireTable 已移除），
+  //    缓存本身仍是 `storages/session_projcache/sessions/<id>.json` 一个文件
+  //    （2026-12-14 按实盘核对），所以直接删文件就是完整清理。
+  await dropProjectionCache(id)
 
-  // 7. 同步包：删掉这个会话在 SessionsExport 里的包，否则下次同步会把它当「仅包」导回来。
+  // 7. 同步包：默认保留（`SessionsExport/` 里的包是用户的备份，删会话不连坐）。
+  //    只有回溯这类日志被改写过的路径会传 keepPackages: false 清掉对不上的旧包。
   const workspaceCwd =
     typeof options.fallbackCwd === 'string' && options.fallbackCwd.length > 0
       ? options.fallbackCwd
@@ -352,7 +373,7 @@ export async function deleteSession(ctx, id, options = {}) {
         : typeof options.header === 'object' && options.header && typeof options.header.cwd === 'string' && options.header.cwd.length > 0
           ? options.header.cwd
           : process.cwd()
-  const removedPackages = options.keepPackages === true ? [] : await removeSyncPackages(id, workspaceCwd)
+  const removedPackages = options.keepPackages === false ? await removeSyncPackages(id, workspaceCwd) : []
 
   // 8. 冷会话没有 disposed 事件，直接通知客户端移除行。
   if (!detached) {
@@ -383,7 +404,7 @@ export function deleteCapabilities() {
       id: 'lifecycle.delete',
       toolName: 'delete',
       description:
-        '删除会话；子代理会话随上级一起删除，同步目录里对应的包也一起删掉（不留备份）。运行中的会话拒绝删除。ids 支持多个。',
+        '删除会话；子代理会话随上级一起删除。SessionsExport 里的同步包保留（备份不连坐），要清就用同步面板的「删包」。运行中的会话拒绝删除。ids 支持多个。',
       parameters: {
         type: 'object',
         properties: {

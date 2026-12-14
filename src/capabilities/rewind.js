@@ -1,12 +1,16 @@
 /**
  * 回溯 / 分叉能力（L2，3.4）。
  *
- * 两条路径：
- *   - fork：保留源会话，新会话的 parentSession = 源 id；
- *   - replace：先建好新会话，再删掉源会话（原始字节只放内存，失败时写回），新会话顶替源的位置（新 id）。
+ * 三条路径：
+ *   - fork：保留源会话，新建独立根会话（不写 parentSession）；
+ *   - replace（活会话）：先建好新会话，再删掉源会话（原始字节只放内存，失败时写回），新 id 顶替源位置；
+ *   - replace（冷会话）：**原地同 id 截断**——删掉旧工件后用同一 id 重写「目标轮之前的前缀 + 一条标记」，
+ *     再 `agents.resume` 挂回去。树/颜色/置顶/归档/工作区登记都以 id 为键，全程不用搬。
  *
- * 不碰 DSH 私有表。活会话删除后旧 agent 仍会留在 ctx.agents（0.10.6 实测），
- * 因此 replace 不能复用源 id；这是文档里写明的已知限制。
+ * 为什么活会话不复用 id：活会话删除后旧 agent 仍留在 `ctx.agents` 注册表，
+ * 同 id 重建会报 `agent "<id>" is already registered`；冷会话没有这个登记问题。
+ *
+ * 不碰 DSH 私有表；所有能力经 `ctx` 服务表达。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -15,7 +19,7 @@ import { join } from 'node:path'
 import { parseLog } from '../kernel/codec.js'
 import { computeCut } from '../kernel/seed.js'
 import {
-  branchChildren, buildRewindSeed, closedTurns, countPriorRewinds, findTargetByMessageId,
+  branchChildren, buildInPlaceTail, buildRewindSeed, closedTurns, countPriorRewinds, findTargetByMessageId,
   findTargetTurn, hasUnsupportedContent, rewindNotice, targetUserMessage, targetUserText,
 } from '../domain/rewind.js'
 import { optionalService, requireService, workspaceFlags } from '../domain/index.js'
@@ -25,7 +29,7 @@ import {
 } from '../domain/tree.js'
 import { recordTransaction } from '../domain/journal.js'
 import { readTranscript } from './transcript.js'
-import { deleteSession } from './delete.js'
+import { deleteSession, dropProjectionCache } from './delete.js'
 
 async function readRecord(ctx, id) {
   const live = optionalService(ctx, 'sessions')?.get?.(id)
@@ -171,6 +175,168 @@ async function removeChildPlacement(ctx, sessionId, workspace) {
 }
 
 /**
+ * 把一个会话**同 id** 的日志整体重写：先建（id 必须已不存在）再按序 append 再 flush。
+ *
+ * 与 `restoreOld` 的区别：这里不碰工作区树/颜色/挂载（原地回溯时它们本来就还在），
+ * 只负责把字节写成一份合法日志。
+ *
+ * @param {object} ctx 插件上下文
+ * @param {object} header 头行（可带 `type`，会被去掉）
+ * @param {object[]} events 事件
+ * @param {number} inheritedEventCount 继承切点（seeded 会话必须给）
+ */
+async function rewriteLog(ctx, header, events, inheritedEventCount) {
+  const persistence = requireService(ctx, 'sessionPersistence')
+  const clean = { ...header }
+  delete clean.type
+  const handle = await persistence.create(
+    clean,
+    header.isSeeded === true ? { inheritedEventCount } : undefined,
+  )
+  try {
+    if (events.length > 0) await handle.append(events)
+    await handle.flush()
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * 原地回溯：冷会话（`sessions.get(id)` 为空）在同 id 上截断重建。
+ *
+ * 前置：`record` 已在内存里（含完整事件），源会话不在 `ctx.agents`/`ctx.sessions`。
+ * 好处：树节点、颜色、置顶、归档、工作区登记都以 id 为键，全程不用搬。
+ * 代价：同 id 的同步包会随会话删掉（否则被砍掉的轮次下次同步又被导回），
+ *       下次同步时按本地（已截断）内容重新导出。
+ *
+ * @param {object} input 见调用点
+ */
+async function inPlaceRewind(input) {
+  const {
+    ctx, id, record, target, user, text, removedTurns, count, options, setup, args, hasAttachments, title,
+  } = input
+  const persistence = requireService(ctx, 'sessionPersistence')
+  const agents = requireService(ctx, 'agents')
+  const warnings = []
+  const bytes = await snapshotOld(ctx, id)
+  const parsed = parseLog(bytes)
+  if (parsed.header?.id !== id) throw new Error('快照头行 id 不匹配')
+  const tail = buildInPlaceTail({
+    events: record.events,
+    target,
+    targetEventSeq: user.seq,
+    count,
+    removedTurns,
+    sessionId: id,
+  })
+  const originalCut = computeCut(record.events)
+  const cut = computeCut(tail.events)
+  if (record.header.isSeeded === true) {
+    // 目标轮落在继承前缀里会把 session/end-seed 一起截掉，日志直接非法。
+    if (tail.boundary <= originalCut) throw new Error('目标轮落在继承前缀里，无法原地回溯')
+    if (cut !== originalCut) throw new Error('原地回溯会破坏继承切点，已中止')
+  }
+  const fallbackCwd = typeof record.header.cwd === 'string' ? record.header.cwd : process.cwd()
+  await deleteSession(ctx, id, {
+    fallbackCwd,
+    header: record.header,
+    op: 'rewind-inplace',
+    keepPlacement: true,
+    // 截断后的日志和同步包已经对不上，旧包留着会让下次同步判冲突，清掉。
+    keepPackages: false,
+  })
+  let child
+  try {
+    await rewriteLog(ctx, record.header, tail.events, cut)
+    child = await agents.resume({ resumeSessionId: id, agentOptions: options, setup })
+    if (typeof args.permission === 'string' && args.permission.length > 0) {
+      const permissions = optionalService(ctx, 'permissionPresets')
+      if (!permissions || typeof permissions.set !== 'function') throw new Error('当前 DSH 没有权限服务，无法应用权限选择')
+      permissions.set(child.agent.session, args.permission)
+    }
+    if (typeof title === 'string' && title.length > 0) {
+      const titles = optionalService(ctx, 'sessionTitle')
+      if (titles && typeof titles.rename === 'function') {
+        // 标题事件若在目标轮之后才写，截断后就没有标题了；用截断前读到的那份补写。
+        try {
+          const current = typeof titles.get === 'function' ? titles.get(child.agent.session) : undefined
+          if (!current || !current.title) titles.rename(child.agent.session, title)
+        } catch {
+          warnings.push('标题继承失败，可在会话里改名')
+        }
+      }
+    }
+    if (args.defer !== true) {
+      child.agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+      })
+    }
+    const sessions = optionalService(ctx, 'sessions')
+    if (sessions && typeof sessions.flush === 'function') await sessions.flush(child.agent.session)
+  } catch (error) {
+    try {
+      await child?.dispose?.()
+    } catch {
+      // 继续恢复。
+    }
+    let restored = false
+    try {
+      if (await persistence.stat(id).catch(() => undefined)) {
+        await deleteSession(ctx, id, {
+          fallbackCwd,
+          header: record.header,
+          op: 'rewind-inplace-rollback',
+          keepPlacement: true,
+          keepPackages: false,
+        })
+      }
+      await rewriteLog(ctx, parsed.header, parsed.events, computeCut(parsed.events))
+      // 半成品那轮可能已经把投影写进缓存，恢复原日志后必须丢掉，否则读模型还是截断后的。
+      await dropProjectionCache(id)
+      restored = true
+    } catch {
+      // 保留原始错误，恢复失败在 message 里说明。
+    }
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`${reason}（旧会话恢复：${restored ? '成功' : '未确认'}）`)
+  }
+  ctx.emit('api-session/added', {
+    sessionId: id,
+    updatedAt: Date.now(),
+    running: false,
+    blank: false,
+    agentAvailable: true,
+    ...(typeof record.header.cwd === 'string' ? { cwd: record.header.cwd } : {}),
+  })
+  await recordTransaction({
+    op: 'rewind',
+    id,
+    sessionId: id,
+    mode: 'replace',
+    inPlace: true,
+    targetTurn: target.turn,
+    count,
+    removedTurns,
+    deferred: args.defer === true,
+  })
+  return {
+    ok: true,
+    sessionId: id,
+    mode: 'replace',
+    inPlace: true,
+    count,
+    removedTurns,
+    warnings,
+    ...(args.defer === true ? { draftText: text } : {}),
+    hasAttachments,
+    deferred: args.defer === true,
+  }
+}
+
+/**
  * 取源会话原始字节，只放内存：replace 失败时用它把旧会话写回去。
  * 不落盘（删除就是删除，备份是用户显式「导出」的事）。
  */
@@ -262,6 +428,9 @@ async function applyRewind(ctx, args) {
   const text = typeof args.text === 'string' && args.text.trim().length > 0 ? args.text : originalText
   if (text.trim().length === 0) throw new Error('回溯内容不能为空')
 
+  // 冷/活要在 stopSource 之前判定：活会话只 cancel、不卸载，所以它仍然算「活」。
+  const liveBefore = Boolean(optionalService(ctx, 'sessions')?.get?.(id))
+
   await stopSource(ctx, id)
   await flushSource(ctx, id)
 
@@ -328,6 +497,28 @@ async function applyRewind(ctx, args) {
   const newId = `session-${randomUUID()}`
   const title = await titleOf(ctx, id)
   const placement = await placementOf(ctx, id)
+
+  // 冷会话的 replace 走原地同 id 截断：没有活 agent 要卸载（不碰 already-registered），
+  // 树节点、颜色、置顶、归档、工作区登记都以 id 为键，全程不用搬。
+  if (mode === 'replace' && !liveBefore) {
+    return inPlaceRewind({
+      ctx,
+      id,
+      record,
+      target,
+      user,
+      text,
+      removedTurns,
+      // 原地截断的标记正好落在 target.startSeq 上，重复截断同一轮时要把它数进去（+1 上界）。
+      count: countPriorRewinds(record.events, target.startSeq + 1) + 1,
+      options,
+      setup,
+      args,
+      hasAttachments,
+      title,
+    })
+  }
+
   const agents = requireService(ctx, 'agents')
   let child
   let snapshot = null
@@ -371,6 +562,8 @@ async function applyRewind(ctx, args) {
         fallbackCwd: typeof record.header.cwd === 'string' ? record.header.cwd : process.cwd(),
         header: record.header,
         op: 'rewind',
+        // 源会话被截断/替换，旧包对不上新分支，清掉。
+        keepPackages: false,
       })
     }
     const sessions = optionalService(ctx, 'sessions')

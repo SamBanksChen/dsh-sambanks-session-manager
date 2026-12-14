@@ -240,7 +240,7 @@ export function apply(ctx) {
               const deletingCurrent = sessionId === currentSessionRef.id
               requestConfirm({
                 title: '删除会话',
-                message: `确定删除「${title}」？删除会移除日志文件，不可撤销。${deletingCurrent ? '这是当前正在查看的会话，删除后会退回上一个会话。' : ''}`,
+                message: `确定删除「${title}」？删除会移除日志文件，不可撤销；SessionsExport 里的同步包会保留。${deletingCurrent ? '这是当前正在查看的会话，删除后会退回上一个会话。' : ''}`,
                 confirmLabel: '删除',
                 danger: true,
                 onOk: async () => {

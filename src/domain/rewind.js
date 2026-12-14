@@ -145,7 +145,8 @@ export function buildRewindSeed({
   sourceSessionId, replaces, now = Date.now(),
 }) {
   const prefix = sanitizeRewindNotices(events.slice(0, target.startSeq))
-  if (prefix.length !== target.startSeq || prefix.at(-1)?.seq !== target.startSeq - 1) {
+  if (prefix.length !== target.startSeq
+    || (prefix.length > 0 && prefix.at(-1)?.seq !== target.startSeq - 1)) {
     throw new Error('目标轮之前的日志前缀不是连续事件')
   }
   const seed = [...prefix, {
@@ -174,6 +175,59 @@ export function buildRewindSeed({
     seed,
     inheritedEventCount: prefix.length,
     prefixLength: prefix.length,
+    markerSeq,
+  }
+}
+
+/**
+ * 原地回溯（冷会话同 id 截断）：保留目标轮之前的原始事件（seq 不变、不重新编号、
+ * 不插 `session/end-seed`），只在末尾追加一条 replace 标记。
+ *
+ * 与 `buildRewindSeed` 的差别：那条路给**新会话**造种子，所以要降级旧 notice、
+ * 补继承 cut、把所有 seq 从 0 重排；同 id 原地截断保留的仍是同一份日志前缀，
+ * 重排反而会破坏事件之间的引用关系。
+ *
+ * @param {object} input
+ * @param {object[]} input.events 源事件（完整日志）
+ * @param {object} input.target 目标轮
+ * @param {number} [input.targetEventSeq] 目标用户消息 seq；缺省用目标轮 startSeq
+ * @param {number} input.count 本次计数（replace 已 +1）
+ * @param {number} input.removedTurns 删除轮数
+ * @param {string} [input.sessionId] 会话 id（写进标记）
+ * @param {number} [input.now] 时间戳
+ * @returns {{ events: object[], boundary: number, markerSeq: number }}
+ */
+export function buildInPlaceTail({
+  events, target, targetEventSeq, count, removedTurns, sessionId, now = Date.now(),
+}) {
+  const prefix = events.slice(0, target.startSeq)
+  if (prefix.length !== target.startSeq
+    || (prefix.length > 0 && prefix.at(-1)?.seq !== target.startSeq - 1)) {
+    throw new Error('目标轮之前的日志前缀不是连续事件')
+  }
+  const markerSeq = prefix.length
+  return {
+    events: [
+      ...prefix,
+      {
+        ...createMarker('rewind', {
+          kind: 'replace',
+          count,
+          targetTurn: target.turn,
+          targetEventSeq: Number.isInteger(targetEventSeq) ? targetEventSeq : target.startSeq,
+          removedTurns,
+          removedEvents: events.length - target.startSeq,
+          // 原地回溯不换 id：不写 `sourceSessionId` / `replaces`，否则会被
+          // 轮次图与幽灵扫描当成「指向自己的分支」。
+          ...(typeof sessionId === 'string' ? { inPlaceOf: sessionId } : {}),
+          source: 'ui',
+          inPlace: true,
+        }),
+        seq: markerSeq,
+        time: now,
+      },
+    ],
+    boundary: markerSeq,
     markerSeq,
   }
 }

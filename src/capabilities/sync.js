@@ -4,16 +4,15 @@
  * 约定：
  *   - 包 = `SessionsExport/<树文件夹...>/<标题>-<id8>.jsonl.zstd`，一个会话一份；
  *     配对以**包内 header.id** 为准，标题/文件夹改名后仍能认出来。
- *   - 方向不靠 mtime 猜：会话日志是只追加的事件流，比较两侧事件的**前缀关系**：
- *       包内容是本地前缀 → 本地在上次同步之后追加过 → 写包（local-newer）
- *       本地内容是包前缀 → 包里有本地没有的内容   → 导回（package-newer）
- *       互不为前缀       → 两侧都改过、无法判定   → conflict，要人决定
- *     内容指纹（事件 + 除 cwd 外的头字段）相同 → same。
- *   - 只有「缺一边」或「互不为前缀」这种内容判不出来的项才要人决定，默认值：
- *       仅本地 → 写包；仅包 → 导回 / 删除包；冲突 → 用本地覆盖包 / 用包覆盖本地。
+ *   - 单项状态看内容：会话日志只追加，比较两侧事件的前缀关系——
+ *       包内容是本地前缀 → local-newer；本地内容是包前缀 → package-newer；
+ *       互不为前缀 → conflict；内容指纹（事件 + 除 cwd 外的头字段）相同 → same。
+ *   - 一次同步只有一个默认方向（写包 / 导回，不出现「混合」）：自动判断只定默认行为，
+ *     单个会话/包与整体方向不符时只能由用户决定（显式 `direction` 或逐项 `overrides`）。
+ *     directionOf() 见函数注释；非一致项的默认动作全部跟方向走。
  *   - 动作：export 写包；import 覆盖本地；drop-package 直接删包；skip 不动。
  *     **所有动作都不再自己留备份**：删除就是删除，备份是用户显式「导出」的事。
- *   - 子会话不单独决策：父会话定了方向，子会话跟随（父会话一致时才用自己的方向）。
+ *   - 子会话不单独决策：父会话定了动作，子会话跟随（父会话一致时才用自己的动作）。
  *   - 只由 GUI 右键「同步…」调用，不注册成 agent 工具。
  */
 
@@ -224,8 +223,8 @@ function decide(local, pkg, packageEvents) {
 }
 
 /**
-/**
- * 每种状态可选的动作。第一个按整体方向重排（见 orderedActions），第二个是反方向：
+ * 每种状态可选的动作，列顺序固定：第一列写包（仅包项为删包——删除是写包的一种特定形式），
+ * 第二列导回。默认动作不改变列序，由 `defaultAction` 字段另行给出：
  * 反向允许，但执行前要二次确认（GUI 负责）；内容已证明方向的项也给反向，用户说了算。
  */
 const ACTIONS = {
@@ -240,12 +239,12 @@ const ACTIONS = {
     { action: 'import', label: '导回', tone: 'import' },
   ],
   'package-newer': [
-    { action: 'import', label: '导回', tone: 'import' },
     { action: 'export', label: '写包', tone: 'export' },
+    { action: 'import', label: '导回', tone: 'import' },
   ],
   'package-only': [
-    { action: 'import', label: '导回', tone: 'import' },
     { action: 'drop-package', label: '删包', tone: 'drop' },
+    { action: 'import', label: '导回', tone: 'import' },
   ],
   conflict: [
     { action: 'export', label: '写包', tone: 'export' },
@@ -253,53 +252,61 @@ const ACTIONS = {
   ],
 }
 
-/**
- * 一个范围里的整体方向：能确定的项说了算。
- *
- * 「仅包」项内容上分不出「本地删了」和「另一台新加的」，但它不该自己决定方向——
- * 同一次同步要么整体写包、要么整体导回（用户口径）。所以：
- *   - 有「本地较新 / 仅本地」而没有「包较新」→ 方向 = 写包，仅包项按过期处理（删包）
- *   - 有「包较新」而没有本地较新的项     → 方向 = 导回，仅包项跟着导回
- *   - 两样都有（真的混合）               → mixed，逐项按各自状态走
- *   - 什么都没有（全一致 / 只有仅包）    → import（只有包，说明包里是外部新加的）
- */
-function directionOf(items) {
-  let localAhead = 0
-  let packageAhead = 0
-  let packageOnly = 0
-  for (const item of items) {
-    if (item.status === 'local-only' || item.status === 'local-newer') localAhead += 1
-    else if (item.status === 'package-newer') packageAhead += 1
-    else if (item.status === 'package-only') packageOnly += 1
-  }
-  if (localAhead > 0 && packageAhead === 0) return 'export'
-  if (packageAhead > 0 && localAhead === 0) return 'import'
-  if (localAhead > 0 && packageAhead > 0) return 'mixed'
-  if (packageOnly > 0) return 'import'
-  return 'none'
+/** 这一项指向哪一侧更新，以及那次更新的文件时间。 */
+function newerSideOf(item) {
+  const localAt = Number.isFinite(item.local && item.local.mtimeMs) ? item.local.mtimeMs : 0
+  const packageAt = Number.isFinite(item.package && item.package.mtimeMs) ? item.package.mtimeMs : 0
+  if (item.status === 'local-only' || item.status === 'local-newer') return { side: 'export', at: localAt }
+  if (item.status === 'package-only' || item.status === 'package-newer') return { side: 'import', at: packageAt }
+  // conflict：内容上分不出谁新，按文件时间取更晚的一侧；相同按写包。
+  return packageAt > localAt ? { side: 'import', at: packageAt } : { side: 'export', at: localAt }
 }
 
-/** 状态 + 整体方向 → 这一项默认做什么。 */
+/** 候选里谁的修改时间最新就跟谁；时间相同（或读不到时间）固定写包。 */
+function latestSideOf(items) {
+  let best = null
+  for (const item of items) {
+    const candidate = newerSideOf(item)
+    if (
+      best === null ||
+      candidate.at > best.at ||
+      (candidate.at === best.at && candidate.side === 'export' && best.side !== 'export')
+    ) {
+      best = candidate
+    }
+  }
+  return best ? best.side : 'none'
+}
+
+/**
+ * 一个范围里的整体方向（只给默认动作的初始建议，不是硬规则；错了用户可在面板里改）。
+ *   1. 两边都有内容且不一致的项（本地较新 / 包较新 / 冲突）：取其中修改时间最晚的一侧；
+ *   2. 没有这类项（或它们全部一致）：看只有一边有的项（仅本地 / 仅包），同样取更晚的一侧；
+ *   3. 什么都没有 → none（没有要同步的内容）。
+ * 时间相同或读不到时间时固定写包。
+ */
+function directionOf(items) {
+  const paired = items.filter(
+    (item) => item.status === 'local-newer' || item.status === 'package-newer' || item.status === 'conflict',
+  )
+  if (paired.length > 0) return latestSideOf(paired)
+  const single = items.filter((item) => item.status === 'local-only' || item.status === 'package-only')
+  return latestSideOf(single)
+}
+
+/** 状态 + 整体方向 → 这一项的默认动作；非一致项全部跟整体方向走。 */
 function defaultAction(status, direction) {
-  if (status === 'local-only' || status === 'local-newer') return 'export'
-  if (status === 'package-newer') return 'import'
-  // 冲突：跟着整体方向走（导回时说明包那边更新），混合或没方向时保本地。
-  if (status === 'conflict') return direction === 'import' ? 'import' : 'export'
+  if (status === 'same') return 'skip'
+  // 仅本地在导回方向下没有包可导，默认不动（可手动改为写包）。
+  if (status === 'local-only') return direction === 'import' ? 'skip' : 'export'
+  // 仅包在写包方向下当本地已删的过期包处理：默认删包。
   if (status === 'package-only') return direction === 'export' ? 'drop-package' : 'import'
-  return 'skip'
+  // local-newer / package-newer / conflict：默认都跟整体方向走，反向由用户逐项改。
+  return direction === 'import' ? 'import' : 'export'
 }
 
 function actionsOf(status) {
   return ACTIONS[status] || []
-}
-
-/** 选项排序：这一项按整体方向算出来的默认动作排最前，和顶部「全部」的顺序一致。 */
-function orderedActions(item, direction) {
-  const options = actionsOf(item.status)
-  if (options.length < 2) return options
-  const preferred = defaultAction(item.status, direction)
-  const first = options.find((option) => option.action === preferred)
-  return first ? [first, ...options.filter((option) => option.action !== preferred)] : options
 }
 
 /** 用户给的逐项选择：只保留字符串值，其余忽略。 */
@@ -323,6 +330,7 @@ function resolveAction(item, overrides, direction) {
   // 选了 noop 的选项：显示上算选中，执行时什么都不做。
   if (chosen) return chosen.noop === true ? 'skip' : chosen.action
   const fallback = defaultAction(item.status, direction)
+  if (fallback === 'skip') return 'skip'
   const preferred = options.find((option) => option.action === fallback) || options[0]
   return preferred.noop === true ? 'skip' : preferred.action
 }
@@ -415,6 +423,7 @@ export async function buildSyncPlan(ctx, args) {
   const workspacePath = workspace.path
   const tree = treeOf(store, workspace.id)
   const overrides = normalizeOverrides(args.overrides)
+  const requestedDirection = args.direction === 'export' || args.direction === 'import' ? args.direction : null
 
   let scope
   if (nodeId) {
@@ -564,28 +573,44 @@ export async function buildSyncPlan(ctx, args) {
     }
   }
 
-  // 整体方向：由能确定的项决定，仅包项跟着走（见 directionOf）。
+  // 整体方向：先看两边都有的项、再按最新修改时间取舍只给一个默认值，不返回「混合」（见 directionOf）。
   const flat = entries.flatMap((entry) => [entry, ...(entry.children || [])])
-  const direction = directionOf(flat)
+  const suggested = directionOf(flat)
+  const direction = requestedDirection || suggested
 
   // 每项附上可选动作与这次的动作；子会话跟着父会话，父会话一致时用自己的默认。
   for (const entry of entries) {
-    entry.actions = orderedActions(entry, direction)
+    entry.actions = actionsOf(entry.status)
+    entry.defaultAction = defaultAction(entry.status, direction)
     entry.action = resolveAction(entry, overrides, direction)
-    if (entry.status !== 'same' && entry.action !== defaultAction(entry.status, direction)) entry.reversed = true
+    if (entry.status !== 'same' && entry.action !== 'skip' && entry.action !== entry.defaultAction) {
+      entry.reversed = true
+    }
     for (const child of entry.children || []) {
-      child.actions = orderedActions(child, direction)
+      child.actions = actionsOf(child.status)
+      child.defaultAction = defaultAction(child.status, direction)
       const allowed = child.actions.map((option) => option.action)
       const wanted = Object.prototype.hasOwnProperty.call(overrides, child.sessionId) ? overrides[child.sessionId] : null
+      let handled = false
       if (typeof wanted === 'string' && allowed.includes(wanted)) {
-        child.action = wanted
+        const option = child.actions.find((candidate) => candidate.action === wanted)
+        child.action = option && option.noop === true ? 'skip' : wanted
         child.overridden = true
-        continue
+        handled = true
       }
-      const inherited = entry.action !== 'skip' && child.status !== 'same' && allowed.includes(entry.action)
-      child.action = inherited ? entry.action : resolveAction(child, {}, direction)
-      if (inherited) child.followsParent = true
-      if (child.status !== 'same' && child.action !== defaultAction(child.status, direction)) child.reversed = true
+      if (!handled) {
+        const inherited = entry.action !== 'skip' && child.status !== 'same' && allowed.includes(entry.action)
+        if (inherited) {
+          const option = child.actions.find((candidate) => candidate.action === entry.action)
+          child.action = option && option.noop === true ? 'skip' : entry.action
+          if (child.action !== 'skip') child.followsParent = true
+        } else {
+          child.action = resolveAction(child, {}, direction)
+        }
+      }
+      if (child.status !== 'same' && child.action !== 'skip' && child.action !== child.defaultAction) {
+        child.reversed = true
+      }
     }
   }
 
@@ -608,6 +633,7 @@ export async function buildSyncPlan(ctx, args) {
     reversed: 0,
     pending: 0,
     direction,
+    suggested,
     actions: { export: 0, import: 0, 'drop-package': 0 },
   }
   const count = (item) => {
@@ -769,6 +795,11 @@ export function syncCapabilities() {
       workspaceId: { type: 'string', description: '工作区 id（文件夹同步必填；会话同步可省略）' },
       nodeId: { type: 'string', description: '要同步的文件夹节点 id' },
       sessionId: { type: 'string', description: '要同步的会话 id（与 nodeId 二选一）' },
+      direction: {
+        type: 'string',
+        enum: ['export', 'import'],
+        description: '用户指定的整体方向（覆盖自动判断的初始方向）；不传则自动给默认方向',
+      },
       overrides: {
         type: 'object',
         description: '逐项动作：{会话 id: export|import|drop-package}；只对当次执行有效，非法值回落默认',
@@ -783,7 +814,7 @@ export function syncCapabilities() {
       toolName: 'sync-plan',
       agentTool: false,
       description:
-        '比对会话树范围与 SessionsExport 包：按事件前缀判方向，返回每项状态、可选动作与本次动作（一致/本地较新/包较新/仅本地/仅包/冲突）。',
+        '比对会话树范围与 SessionsExport 包：按事件前缀判每项状态，给出一个整体默认方向（写包/导回，无同步项为 none）与每项默认动作；可用 direction 覆盖默认方向。',
       parameters,
       run: async (ctx, args) => buildSyncPlan(ctx, args),
     },

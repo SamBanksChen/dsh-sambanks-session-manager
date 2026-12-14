@@ -9,6 +9,8 @@ import { join } from 'node:path'
 
 import { createRegistry, executeCapability } from '../src/capabilities/registry.js'
 import { deleteCapabilities } from '../src/capabilities/delete.js'
+import { deleteSession } from '../src/capabilities/delete.js'
+import { encodeLog } from '../src/kernel/codec.js'
 
 const header = {
   type: 'session',
@@ -63,6 +65,56 @@ test('删除：删会话目录、移出工作区登记，不再留备份', async
   assert.equal(detached.includes(header.id), true, '应从工作区摘除')
   await assert.rejects(() => stat(sessionDir), '会话目录应被删除')
   assert.equal(result.deleted[0].removedPackages.length, 0, '没有包时不该报删包')
+})
+
+test('删除：同步包保留（删会话不连坐备份）', async () => {
+  const base = join(process.cwd(), '.build', 'tmp')
+  await mkdir(base, { recursive: true })
+  const root = await mkdtemp(join(base, 'session-manager-test-'))
+  const sessionDir = join(root, 'sessions', 'project-a', header.id)
+  await mkdir(sessionDir, { recursive: true })
+  const logPath = join(sessionDir, 'session.v4.jsonl.zstd')
+  await writeFile(logPath, encodeLog({ ...header, cwd: root }, []))
+
+  // 同步包：SessionsExport/<文件夹>/<标题>-<id8>.jsonl.zstd
+  const pkgDir = join(root, 'SessionsExport', '文件夹')
+  await mkdir(pkgDir, { recursive: true })
+  const pkgFile = join(pkgDir, `测试会话-fake-000.jsonl.zstd`)
+  await writeFile(pkgFile, encodeLog({ ...header, cwd: root }, []))
+
+  const detached = []
+  const ctx = fakeCtx({ cwd: root, logPath, headers: [{ ...header, cwd: root }], detached })
+  const result = await deleteSession(ctx, header.id, { fallbackCwd: root, header: { ...header, cwd: root } })
+
+  assert.equal(result.removed, true)
+  assert.deepEqual(result.removedPackages, [], '默认不删同步包')
+  await stat(pkgFile) // 包必须还在
+  await assert.rejects(() => stat(sessionDir), '会话目录应被删除')
+})
+
+test('删除：keepPackages=false（回溯用）时连同步包一起删', async () => {
+  const base = join(process.cwd(), '.build', 'tmp')
+  await mkdir(base, { recursive: true })
+  const root = await mkdtemp(join(base, 'session-manager-test-'))
+  const sessionDir = join(root, 'sessions', 'project-a', header.id)
+  await mkdir(sessionDir, { recursive: true })
+  const logPath = join(sessionDir, 'session.v4.jsonl.zstd')
+  await writeFile(logPath, encodeLog({ ...header, cwd: root }, []))
+
+  const pkgDir = join(root, 'SessionsExport', '文件夹')
+  await mkdir(pkgDir, { recursive: true })
+  const pkgFile = join(pkgDir, '测试会话-fake-000.jsonl.zstd')
+  await writeFile(pkgFile, encodeLog({ ...header, cwd: root }, []))
+
+  const ctx = fakeCtx({ cwd: root, logPath, headers: [{ ...header, cwd: root }], detached: [] })
+  const result = await deleteSession(ctx, header.id, {
+    fallbackCwd: root,
+    header: { ...header, cwd: root },
+    keepPackages: false,
+  })
+
+  assert.equal(result.removedPackages.length, 1, JSON.stringify(result.removedPackages))
+  await assert.rejects(() => stat(pkgFile), '同步包应被删除')
 })
 
 test('删除：运行中的会话拒绝删除', async () => {

@@ -1,10 +1,10 @@
 /**
  * 会话树右键「同步…」弹窗。
  *
- * 口径：一次同步只有一个整体方向——能确定的项（本地较新 / 仅本地 / 包较新）定方向，
- * 「仅包」这种内容判不出来的项跟着方向走（写包方向下按过期删包，导回方向下跟着导回）。
- * 每张卡片整块涂成方向色，点一下换到反方向；「全部」把同方向的项一次设好。
- * 与判断方向相反的项，点同步时要再点一次确认。
+ * 口径：一次同步只有一个默认方向；自动判断只定默认行为，单个会话/包与整体方向不符由用户改。
+ * 动作列固定：第一列写包（仅包项为删包——删除是写包的一种特定形式），第二列导回。
+ * 每张卡片整块涂成方向色，点一下换到反方向；顶部「全部」的两个按钮与行内两列上下对齐。
+ * 与默认方向相反的项，点同步时要再点一次确认。
  * 数据走 `/api/session-manager/sync-*`，挂在 `shell.overlay`。
  */
 import { React, h } from '../react.js'
@@ -23,6 +23,9 @@ const DIRECTION_LABEL = {
 const ACTION_LABEL = { export: '写包', import: '导回', 'drop-package': '删包', skip: '一致' }
 
 const ACTION_TONE = { export: 'export', import: 'import', 'drop-package': 'drop', skip: 'ok' }
+
+// 列顺序固定：第一列写包（仅包项为删包），第二列导回；不随默认方向重排。
+const BULK_ORDER = ['export', 'import']
 
 function shortClock(ms) {
   const text = formatTime(ms)
@@ -170,8 +173,8 @@ export function SyncDialogHost() {
     if (typeof wanted === 'string' && options.some((option) => option.action === wanted)) return wanted
     return item.action || 'skip'
   }
-  /** 计划里每项的第一个动作就是判断方向给的默认动作。 */
-  const defaultOf = (item) => (Array.isArray(item.actions) && item.actions[0] ? item.actions[0].action : 'skip')
+  /** 默认动作由计划单独给出（动作列顺序固定，不能用第一项判断）。 */
+  const defaultOf = (item) => (typeof item.defaultAction === 'string' ? item.defaultAction : 'skip')
   /** 选中 noop 的项显示上算选中，但执行时等于不动。 */
   const effectiveOf = (item) => {
     const action = actionOf(item)
@@ -236,7 +239,6 @@ export function SyncDialogHost() {
     if (doneParts.length === 0) doneParts.push('没有需要同步的内容')
   }
 
-  const bulkOrder = direction === 'import' ? ['import', 'export'] : ['export', 'import']
   const buttonLabel = state.busy
     ? '同步中…'
     : pending === 0
@@ -270,18 +272,22 @@ export function SyncDialogHost() {
                 'span',
                 { className: 'sm-sync-bulk' },
                 h('span', { className: 'sm-sync-note' }, '全部'),
-                ...bulkOrder.map((action) =>
-                  h(
-                    'button',
-                    {
-                      key: action,
-                      className: 'sm-sync-chip',
-                      type: 'button',
-                      'data-tone': ACTION_TONE[action],
-                      disabled: state.busy,
-                      onClick: () => setAll(action),
-                    },
-                    ACTION_LABEL[action],
+                h(
+                  'span',
+                  { className: 'sm-sync-chips' },
+                  ...BULK_ORDER.map((action) =>
+                    h(
+                      'button',
+                      {
+                        key: action,
+                        className: 'sm-sync-chip',
+                        type: 'button',
+                        'data-tone': ACTION_TONE[action],
+                        disabled: state.busy,
+                        onClick: () => setAll(action),
+                      },
+                      ACTION_LABEL[action],
+                    ),
                   ),
                 ),
               ),

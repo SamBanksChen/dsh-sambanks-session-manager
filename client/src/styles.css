@@ -65,7 +65,7 @@
 .sm-sync-bar{display:flex;align-items:center;gap:8px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);}
 .sm-sync-dir{color:var(--dsw-alias-label-secondary);}
 .sm-sync-dir strong{color:var(--dsw-alias-label-primary);font-weight:600;}
-.sm-sync-bulk{display:inline-flex;align-items:center;gap:6px;}
+.sm-sync-bulk{display:inline-flex;align-items:center;gap:6px;padding-right:13px;}
 .sm-sync-note{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8a8a8a);}
 .sm-sync-warn{font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary);}
 .sm-sync-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);}

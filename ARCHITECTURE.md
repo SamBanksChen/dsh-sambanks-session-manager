@@ -11,7 +11,7 @@ DSH 会话管理插件 `dsh-sambanks-session-manager` 的实现结构。本文�
 | Host 半 | DSH 主进程（Node，cordis context） | `index.js` | agent 工具 `session_*`、HTTP `/api/session-manager/*` |
 | 浏览器半 | Web GUI（浏览器 / Electron 渲染进程） | `client/src/client.js` → 构建产物 `client/client.js` | slot 占位、右键菜单、设置页 |
 
-Host 半不 `import` 任何 DSH 包，全部能力经 `ctx` 注入（`sessionQuery`、`sessionPersistence`、`sessionController`、`workspaceRegistry`、`agents`、`presets`、`systemPrompt`、`permissionPresets`、`sessionTitle`、`sessionProjectionCache`、`workspaces`、`tools`、`webServer`），不猴补宿主服务。浏览器半同样只从宿主模块表 `require` `react`、`react-dom`、`@deepseek-ai/dsh-client-ui-primitives`。
+Host 半不 `import` 任何 DSH 包，全部能力经 `ctx` 注入（`sessionQuery`、`sessionPersistence`、`sessionController`、`workspaceRegistry`、`agents`、`presets`、`systemPrompt`、`permissionPresets`、`sessionTitle`、`workspaces`、`tools`、`webServer`），不猴补宿主服务。浏览器半同样只从宿主模块表 `require` `react`、`react-dom`、`@deepseek-ai/dsh-client-ui-primitives`。
 
 插件触碰的三类持久数据：
 
@@ -189,11 +189,11 @@ executeCapability(capability, ctx, args, exec)
 | `read.lineage` | `lineage` | `id` | `{id, rootId, ancestors, members, missingAncestor}` | 无 |
 | `lifecycle.rename` | `rename` | `id`, `title` | `{id, title, via}` | 写用户标题 |
 | `lifecycle.archive` | `archive` | `id?`, `ids?`, `archived?` | `{archived, ids, failures}` | 改归档集合；无标题草稿拒归档 |
-| `lifecycle.delete` | `delete` | `ids` | `{requested, deleted[], failures[]}` | 删目录/文件 → 卸载活会话 → 弃归档/工作区记账 → 清树节点 → 删同步目录里同 id 的包；不留备份 |
+| `lifecycle.delete` | `delete` | `ids` | `{requested, deleted[], failures[]}` | 删目录/文件 → 卸载活会话 → 弃归档/工作区记账 → 清树节点；默认保留 `SessionsExport/` 同步包（`keepPackages: false` 仅供回溯等内部路径清旧包）；不留备份 |
 | `backup.export` | `export` | `ids?`, `all?`, `include_archived?`, `archive?` | `{dirs, exportedCount, exported[], failures[]}` | 按字节写 `SessionsExport/backup/`；`archive` 时顺带归档 |
 | `backup.import` | `import` | `path`, `workspace?`, `overwrite?` | `{target, importedCount, overwrittenCount, imported[], failures[]}` | 写日志 → 挂工作区/树；`overwrite` 直接替换同 id（不备份，导入的包保留） |
-| `backup.sync-plan` | `sync-plan` | `workspaceId?`, `nodeId?`, `sessionId?`, `overrides?` | `{scope, entries[], summary, packagesScanned}`（条目带 `status`、`actions[]`、`action`、`overridden`、`evidence`/`note`） | 无；**`agentTool:false`** |
-| `backup.sync-apply` | `sync-apply` | `workspaceId?`, `nodeId?`, `sessionId?`, `overrides?` | `{scope, exported[], imported[], droppedPackages[], droppedLocals[], skipped[], failures[]}` | 按每项 `action` 写包 / 覆盖本地（先备份）/ 删包 / 删本地；**`agentTool:false`** |
+| `backup.sync-plan` | `sync-plan` | `workspaceId?`, `nodeId?`, `sessionId?`, `direction?`, `overrides?` | `{scope, entries[], summary, packagesScanned}`（条目带 `status`、`local`、`package`、`actions[]`、`action`、`defaultAction`、`reversed`、`overridden`、`followsParent`、`children[]`；`summary` 含 `direction`、`suggested` 与计数） | 无；**`agentTool:false`** |
+| `backup.sync-apply` | `sync-apply` | `workspaceId?`, `nodeId?`, `sessionId?`, `direction?`, `overrides?` | `{scope, exported[], imported[], deletedPackages[], skipped[], failures[]}` | 按每项 `action` 写包 / 覆盖本地（`keepPackages` 保留源包）/ 删包；**`agentTool:false`** |
 | `backup.deepseek-scan` | `scan-deepseek` | `path`, `workspace?` | `{archive, conversations[]}` | 无（`workspace` 参数未被使用） |
 | `backup.deepseek-import` | `import-deepseek` | `path`, `workspace?`, `ids?` | `{archive, importedCount, imported[], failures[]}` | 新建会话 + 写树，一律新 id，不覆盖 |
 | `tree.get` | `tree` | `workspaceId` | `{workspaceId, tree, sessionIds, colors}` | 无 |
@@ -221,18 +221,18 @@ executeCapability(capability, ctx, args, exec)
 
 ### 5.4 同步语义
 
-`backup.sync-plan` / `backup.sync-apply` 的输入是「工作区 + 文件夹节点」或「工作区 + 会话」，二选一；`sync-apply` 另可带 `overrides`。
+`backup.sync-plan` / `backup.sync-apply` 的输入是「工作区 + 文件夹节点」或「工作区 + 会话」，二选一；两者都可带可选 `direction`（`export` / `import`）覆盖自动方向，`sync-apply` 另可带 `overrides`。
 
 - **配对**：以包内 `header.id` 为准（不是文件名）。同一 id 有多个包时取 mtime 最新的一份；文件夹范围里「本地不存在的包」才作为「仅包」候选。
 - **一致判定**：内容指纹 = 事件数组 + 除 `cwd` 外的头字段（id / createdAt / isSeeded / delegationDepth / parentSession / origin / agentPreset）。导入会按目标工作区重写 `cwd`，所以不比原始字节。
-- **方向判定**：会话日志只追加，因此比较两侧事件的**前缀关系**：包内容是本地前缀 → `local-newer`；本地内容是包前缀 → `package-newer`；互不为前缀 → `conflict`。mtime 不参与判定。
+- **单项状态判定**：会话日志只追加，因此比较两侧事件的**前缀关系**：包内容是本地前缀 → `local-newer`；本地内容是包前缀 → `package-newer`；互不为前缀 → `conflict`；指纹相同 → `same`。这一步不看 mtime。
 - **条目状态**：`same` / `local-newer` / `package-newer` / `local-only` / `package-only` / `conflict`。
-- **整体方向**：`directionOf()` 用能确定的项定方向——有「本地较新 / 仅本地」且没有「包较新」→ `export`；有「包较新」且没有本地较新的项 → `import`；两样都有 → `mixed`；都没有（全一致或只有仅包）→ `import`。
-- **动作**：`defaultAction(status, direction)`：`local-only`、`local-newer` → `export`；`package-newer` → `import`；`package-only` 在 `export` 方向下 → `drop-package`（本地已领先，包是过期的），否则 `import`；`conflict` 跟方向（`import` 时用包覆盖，否则保本地写包）。
-- **可选动作**：见 `ACTIONS`，默认方向 + 反方向：`package-newer` ↔ `export`、`conflict`（写包/导回）、`package-only`（删包/导回）。`local-only` 的第二项 `import` 标 `noop: true`（包里没有东西：UI 上可选，`resolveAction` 把它解析成 `skip`，执行时什么都不做）；**同步不会单独删本地会话**，`import` 只在同 id 两侧都存在时替换本地（`keepPackages`）。`orderedActions()` 把默认动作排在最前（GUI 的「全部」同序）。反向执行要二次确认（GUI 两段式按钮），`summary.reversed` 给出反向项数。`overrides`（`{会话 id: action}`）只改当次执行，非法值回落默认。
+- **整体方向（只给默认行为）**：`directionOf()` 每次只返回一个默认方向（`export` / `import`，没有 `mixed`；无待同步项时 `none`），自动判断只定默认值、不替用户决定。判定顺序：先看两边都有且不一致的项（`local-newer` / `package-newer` / `conflict`），有就用它们；没有（或它们全部一致）才看单边项（`local-only` / `package-only`）。候选项按「更新那一侧」的文件 mtime 取最晚的一项：`local-newer` / `local-only` 取本机，`package-newer` / `package-only` 取包，`conflict` 取两侧较晚者；时间相同或读不到时间固定 `export`。`summary.suggested` 是自动方向，`summary.direction` 是最终方向（显式 `direction` 优先）。
+- **默认动作**：`defaultAction(status, direction)` 全部服从整体方向：`same` → `skip`；`local-only` 在 `import` 方向下 → `skip`（没包可导，不动），否则 `export`；`package-only` 在 `export` 方向下 → `drop-package`，否则 `import`；`local-newer` / `package-newer` / `conflict` 一律 `import`（导回方向）或 `export`（写包方向）。**单个会话/包与整体方向不符时只能由用户决定改向**：自动判断不会为该项生成反向动作，反向只能来自用户的逐项 `overrides` 或显式 `direction`。
+- **可选动作**：见 `ACTIONS`，列序固定、不随方向重排：第一列写包（`local-newer` / `package-newer` / `conflict` / `local-only` 为 `export`；`package-only` 为 `drop-package`——删除是写包的一种特定形式），第二列导回（`import`）。`local-only` 的第二项 `import` 标 `noop: true`（包里没有东西：UI 上可选，`resolveAction` 把它解析成 `skip`，执行时什么都不做）；**同步不会单独删本地会话**，`import` 只在同 id 两侧都存在时替换本地（`keepPackages`），所以导回没有「删本地」的对应动作。每项的默认动作由 `defaultAction` 字段给出（动作数组顺序只表示列序，不表示默认）。`reversed` 只标记用户改动后与默认动作不同的项（`skip` 不算），反向执行要二次确认（GUI 两段式按钮），`summary.reversed` 给出反向项数。`overrides`（`{会话 id: action}`）只改当次执行，非法值回落默认。
 - **删除类动作**：只有 `drop-package`（真删包，不留备份）。
 - **执行**：`export` 写包（`<标题>-<id8>.jsonl.zstd`，并清掉同一 id 的旧包文件）；`import` 用原 id 原地重建（`keepPlacement` 保留树位置，`keepPackages` 保住正在导入的那个包）；`drop-package` 直接删该 id 的包（含改名残留）。都不写备份。运行中的会话会被删除管线拒绝并记入 `failures[]`。
-- **子会话**：顶层会话的后代（`origin === 'subagent'`）随父会话一起比对，包放父会话所在文件夹；以 `children[]` 携带。父会话有动作时子会话跟随（`followsParent`），父会话 `same` 时才用自己的默认动作。
+- **子会话**：顶层会话的后代（`origin === 'subagent'`）随父会话一起比对，包放父会话所在文件夹；以 `children[]` 携带。父会话有动作时子会话跟随（`followsParent`），父会话 `same` 时才用自己的默认动作；子会话的单独覆盖与反向同样只能由用户决定（`noop` 继承/覆盖解析成 `skip`）。
 - **目录越界**：范围内的目录若解析到 `SessionsExport/backup/`（即树文件夹恰好叫 `backup`）直接报错，要求改名。
 
 ## 6. L3 表面层
@@ -255,8 +255,8 @@ executeCapability(capability, ctx, args, exec)
 | GET / HEAD | `preview` | `read.get`（`?id=&turn=&max_chars=`，`max_chars` 非正数落 1200） |
 | POST | `action` | 按 `body.action` 分派：`archive` / `unarchive` → `lifecycle.archive`；`delete`；`rename`；`rewind`；`doctor`；`gc-clean`；`deepseek-scan`；`deepseek-import`；`deepseek-cleanup` |
 | POST | `export` | `backup.export`（固定 `{ids, all: true}`） |
-| GET / HEAD | `sync-plan` | `backup.sync-plan`（`?workspaceId=&nodeId=&sessionId=`） |
-| POST | `sync-apply` | `backup.sync-apply`（body `{workspaceId, nodeId?, sessionId?, overrides?}`） |
+| GET / HEAD | `sync-plan` | `backup.sync-plan`（`?workspaceId=&nodeId=&sessionId=&direction=`） |
+| POST | `sync-apply` | `backup.sync-apply`（body `{workspaceId, nodeId?, sessionId?, direction?, overrides?}`） |
 | GET / HEAD / POST | `tree` | GET → `tree.get`（`?workspaceId=`）；POST → `tree.mutate`（body 原样） |
 | GET / HEAD | `turn-tree` | `rewind.tree`（`?id=`） |
 | GET / HEAD | `rewind-options` | `rewind.options`（`?id=&turn=&messageId=`） |
@@ -362,7 +362,7 @@ executeCapability(capability, ctx, args, exec)
 
 `SessionManagerSection` 结构：统计行（会话 / 已归档 / 工作区）→ 常驻按钮行（全选 / 取消选择 / 全部导出 / 导入 / 官网包导入）→ 工作区分组列表（`WorkspaceGroup`，含「已归档 N」可折叠子分组）→ 两个 portal 到 `body` 的浮层（选文件导入、官网包导入）→ 删除确认弹窗 → toast。10 s 轮询刷新。没有「全部导入」入口：批量读取整个 SessionsExport 太容易误操作，跨机器更新改用会话树右键「同步…」。
 
-会话行右键菜单项：归档 / 取消归档 / 导出 / 删除；删除弹窗只说明「连同同步包一起删、不留备份」。多选支持复选框、全选、左键拖框（`Shift` 增选、`Ctrl/Cmd` 减选、空白处清除）。无标题草稿不显示，也不可在此归档/删除。
+会话行右键菜单项：归档 / 取消归档 / 导出 / 删除；删除弹窗说明「删除日志、不写备份，`SessionsExport/` 里的同步包保留」。多选支持复选框、全选、左键拖框（`Shift` 增选、`Ctrl/Cmd` 减选、空白处清除）。无标题草稿不显示，也不可在此归档/删除。
 
 ### 7.5 回溯交互
 
@@ -416,8 +416,8 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 | 兼容性探查 | 真实会话日志「解码 → 校验 → 重编码 → 再解码」，本机没有日志时自动跳过 | `test/real-log.test.mjs` |
 | 兼容性探查 | 客户端契约：`__ModuleLoader__` 装载、`apply` 的 slot/菜单注册、首屏渲染 | `test/bundle-smoke.mjs` |
 | 数据保证 | 会话树存储：节点原样搬运、防环、`index` 插入与重排、颜色校验、删文件夹不连坐 | `test/tree.test.mjs` |
-| 数据保证 | 删除管线：删目录 → 摘工作区登记 → 连坐删同步包，运行中拒删，不留备份 | `test/delete.test.mjs` |
-| 数据保证 | 同步：包命名、按 id 配对、事件前缀判方向、整体方向（1 写包 + 仅包 → 删包 / 只多一个包 → 导回）、冲突、删包真删、导回不删源包、子会话跟随父会话、删除连坐同步包 | `test/sync.test.mjs` |
+| 数据保证 | 删除管线：删目录 → 摘工作区登记，运行中拒删，不写备份，同步包保留（`keepPackages: false` 才删） | `test/delete.test.mjs` |
+| 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定、整体默认方向（两边不一致项按最新 mtime / 单边项按最新 mtime / 同分写包 / 全一致 none）、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」 | `test/sync.test.mjs` |
 | 数据保证 | 幽灵：磁盘幽灵报告与清理、悬空子会话登记报告（含可还原副本与 `parentLive`）、改写父日志（剔除登记 → 全量重编号并重映射 seq 引用 → 备份 → 重读自校验）、运行中/已加载会话拒绝与 `detach` 卸载、幂等 | `test/maintenance.test.mjs` |
 
 发布物打包：只装 `package.json`、`cordis.patch.yml`、`index.js`、`README.md`、`ARCHITECTURE.md`、`docs/`、`src/`、`client/client.js`，用 `tar -czf` 打成 tgz，经 `plugin_manager.install_bundle` 安装。

@@ -563,7 +563,12 @@ export function TreeSidebar(props) {
     if (!entry) return null
     if (entry.pendingInteraction) return { state: 'warning', label: '待处理' }
     if (entry.running === true) return { state: 'ongoing', label: '运行中' }
-    if (entry.completionUnread === true) return { state: 'done', label: '已完成' }
+    // 0.3 的 session-status 快照（`dsh-client-ui-session-status`）：
+    // completionUnread = manualUnread 或（非当前会话且 completedTurn > readTurn），
+    // completionFailed = 这批未读的完成里有过失败。原生侧栏对后者用 error 态。
+    if (entry.completionUnread === true) {
+      return entry.completionFailed === true ? { state: 'error', label: '运行出错' } : { state: 'done', label: '未读' }
+    }
     return null
   }
 

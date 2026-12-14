@@ -355,11 +355,13 @@ function handleSyncPlan(webCtx, registry) {
     if (!trusted(request)) return deny(response)
     if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(response, 'GET')
     const url = new URL(request.url ?? '/', 'http://localhost')
+    const direction = url.searchParams.get('direction') ?? ''
     try {
       const data = await executeCapability(registry.get('backup.sync-plan'), webCtx, {
         workspaceId: url.searchParams.get('workspaceId') ?? '',
         nodeId: url.searchParams.get('nodeId') ?? '',
         sessionId: url.searchParams.get('sessionId') ?? '',
+        ...(direction === 'export' || direction === 'import' ? { direction } : {}),
       })
       return sendJson(response, 200, { ok: true, data })
     } catch (error) {
@@ -380,6 +382,7 @@ function handleSyncApply(webCtx, registry) {
         workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : '',
         nodeId: typeof body.nodeId === 'string' ? body.nodeId : '',
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+        ...(body.direction === 'export' || body.direction === 'import' ? { direction: body.direction } : {}),
         overrides: body.overrides && typeof body.overrides === 'object' && !Array.isArray(body.overrides) ? body.overrides : {},
       })
       return sendJson(response, 200, { ok: true, data })

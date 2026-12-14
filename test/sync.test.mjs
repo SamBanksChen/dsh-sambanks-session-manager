@@ -6,7 +6,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, stat, utimes, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { createRegistry, executeCapability } from '../src/capabilities/registry.js'
@@ -101,6 +101,11 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
     get: (key) => services[key],
     emit: () => {},
   }
+}
+
+async function setTime(file, ms) {
+  const at = new Date(ms)
+  await utimes(file, at, at)
 }
 
 async function writeLog(root, header, events) {
@@ -227,12 +232,14 @@ test('同步计划：包在本地之后追加 → 包较新（导回）；两侧
   const packageNewer = byId.get(h1.id)
   assert.equal(packageNewer.status, 'package-newer', '本地内容是包前缀 → 包较新')
   assert.equal(packageNewer.action, 'import')
-  assert.deepEqual(packageNewer.actions.map((option) => option.action), ['import', 'export'], '导回，可反向写包')
+  assert.equal(packageNewer.defaultAction, 'import')
+  assert.deepEqual(packageNewer.actions.map((option) => option.action), ['export', 'import'], '列序固定：写包在前、导回在后')
 
   const conflict = byId.get(h2.id)
   assert.equal(conflict.status, 'conflict', '两侧都改过 → 冲突')
   assert.equal(conflict.action, 'import', '整体方向是导回，冲突项跟着导回')
-  assert.deepEqual(conflict.actions.map((option) => option.action), ['import', 'export'], '冲突跟着整体方向排')
+  assert.equal(conflict.defaultAction, 'import')
+  assert.deepEqual(conflict.actions.map((option) => option.action), ['export', 'import'], '冲突项同样固定列序')
   assert.equal(plan.summary.direction, 'import', '只有包较新的项 → 整体方向导回')
 })
 
@@ -248,6 +255,8 @@ test('同步计划：只多出一个包、其它都一致 → 整体导回', asy
   assert.equal(plan.summary.direction, 'import', '没有本地较新的证据，只有新包 → 导回')
   const entry = plan.entries.find((item) => item.sessionId === h3.id)
   assert.equal(entry.action, 'import')
+  assert.equal(entry.defaultAction, 'import')
+  assert.deepEqual(entry.actions.map((option) => option.action), ['drop-package', 'import'], '仅包项：删包在第一列，导回在第二列，不随默认动作重排')
   assert.equal(plan.entries.find((item) => item.sessionId === h2.id).status, 'same')
 })
 
@@ -355,7 +364,7 @@ test('单文件导入：保留 id 且删除同 id 旧会话时不连坐包（kee
   assert.equal(after.summary.pending, 0)
 })
 
-test('删除会把同 id 的同步包一起删掉，不留备份', async () => {
+test('删除会话默认不连坐同步包（备份留在 SessionsExport/）', async () => {
   const { deleteCapabilities } = await import('../src/capabilities/delete.js')
   const scene = await makeScene('delete-with-package', {
     local: [{ header: h2, events: [event(0, 'user/message', { text: 'x' })] }],
@@ -368,11 +377,129 @@ test('删除会把同 id 的同步包一起删掉，不留备份', async () => {
   for (const capability of deleteCapabilities()) registry.register(capability)
   const result = await executeCapability(registry.get('lifecycle.delete'), scene.ctx, { ids: [h2.id] })
   assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
-  assert.equal(result.deleted[0].removedPackages.length, 1, JSON.stringify(result.deleted[0]))
-  await assert.rejects(() => stat(pkgFile), '同步包应一起删掉')
+  assert.deepEqual(result.deleted[0].removedPackages, [], JSON.stringify(result.deleted[0]))
+  assert.ok(await stat(pkgFile), '同步包必须还在')
+  await assert.rejects(() => stat(scene.logs.get(h2.id)), '会话日志应被删除')
   const backupNames = await readdir(join(scene.exportRoot, 'backup')).catch(() => [])
   assert.deepEqual(backupNames, [], '不应写 backup')
   assert.equal(shortId(h2.id).length, 8)
+
+  // 包还在 → 再同步时它以「仅包」出现，删除与否由用户在面板里决定。
+  // 会话已经删了，真实 Host 的会话表不会再列它；假服务是静态的，这里补上这一步。
+  const ctxAfter = {
+    get: (key) => {
+      const value = scene.ctx.get(key)
+      if (key !== 'sessionQuery' || !value) return value
+      return {
+        ...value,
+        listSessions: async () => (await value.listSessions()).filter((record) => (record.header || record).id !== h2.id),
+      }
+    },
+    emit: () => {},
+  }
+  const after = await executeCapability(scene.registry.get('backup.sync-plan'), ctxAfter, { workspaceId: 'ws-1', nodeId: 'folder-a' })
+  assert.equal(
+    after.entries.find((entry) => entry.sessionId === h2.id)?.status,
+    'package-only',
+    JSON.stringify(after.entries.map((entry) => [entry.sessionId, entry.status])),
+  )
+})
+
+test('同步计划：默认方向只有一个，混合证据按最新修改时间取舍', async () => {
+  const T = 1764800100000
+  const scene = await makeScene('sync-default-direction', {
+    local: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' }), event(1, 'assistant/message', { text: 'b' })] },
+      { header: h2, events: [event(0, 'user/message', { text: 'x' })] },
+    ],
+    packages: [
+      { header: h1, events: [event(0, 'user/message', { text: 'a' })] },
+      { header: h2, events: [event(0, 'user/message', { text: 'x' }), event(1, 'assistant/message', { text: 'y' })] },
+    ],
+  })
+  const pkg1 = join(scene.exportRoot, 'A', syncFileName('', h1.id))
+  const pkg2 = join(scene.exportRoot, 'A', syncFileName('', h2.id))
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+
+  // 本机 h1 较新、包 h2 较新：两边都有更新时取修改时间更晚的一侧（包 h2 更晚 → 导回）。
+  await setTime(scene.logs.get(h1.id), T + 1000)
+  await setTime(pkg1, T)
+  await setTime(scene.logs.get(h2.id), T)
+  await setTime(pkg2, T + 5000)
+  const importPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(importPlan.summary.direction, 'import')
+  const h1Import = importPlan.entries.find((item) => item.sessionId === h1.id)
+  const h2Import = importPlan.entries.find((item) => item.sessionId === h2.id)
+  assert.equal(h1Import.status, 'local-newer')
+  assert.equal(h1Import.action, 'import', '默认动作跟整体方向走，不因本机较新而单独写包')
+  assert.equal(h2Import.status, 'package-newer')
+  assert.equal(h2Import.action, 'import')
+
+  // 指定整体方向 → 覆盖自动判断的默认方向。
+  const forced = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { ...args, direction: 'export' })
+  assert.equal(forced.summary.direction, 'export')
+  assert.equal(forced.summary.suggested, 'import')
+  assert.equal(forced.entries.find((item) => item.sessionId === h1.id).action, 'export')
+  assert.equal(forced.entries.find((item) => item.sessionId === h2.id).action, 'export')
+
+  // 本机 h1 的修改时间比包 h2 更晚 → 默认方向回到写包。
+  await setTime(scene.logs.get(h1.id), T + 9000)
+  const exportPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(exportPlan.summary.direction, 'export')
+  assert.equal(exportPlan.entries.find((item) => item.sessionId === h2.id).action, 'export')
+})
+
+test('同步计划：只有单边项时按最新修改时间定方向；同分固定写包', async () => {
+  const T = 1764800100000
+  const scene = await makeScene('sync-one-sided-direction', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' })] }],
+    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' })] }],
+  })
+  const pkg3 = join(scene.exportRoot, 'A', syncFileName('', h3.id))
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+
+  await setTime(scene.logs.get(h2.id), T)
+  await setTime(pkg3, T + 5000)
+  const importPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(importPlan.summary.direction, 'import')
+  const localOnly = importPlan.entries.find((item) => item.sessionId === h2.id)
+  assert.equal(localOnly.action, 'skip', '导回方向下仅本地没有可导的包，默认不动')
+  assert.equal(localOnly.defaultAction, 'skip')
+  assert.equal(importPlan.entries.find((item) => item.sessionId === h3.id).action, 'import')
+
+  await setTime(pkg3, T)
+  const tiePlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(tiePlan.summary.direction, 'export', '修改时间相同固定写包')
+  assert.equal(tiePlan.entries.find((item) => item.sessionId === h2.id).action, 'export')
+  assert.equal(tiePlan.entries.find((item) => item.sessionId === h3.id).action, 'drop-package')
+})
+
+test('同步计划：全一致时 direction 为 none，不显示待定', async () => {
+  const scene = await makeScene('sync-all-same', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'same' })] }],
+    packages: [{ header: h2, events: [event(0, 'user/message', { text: 'same' })] }],
+  })
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { workspaceId: 'ws-1', nodeId: 'folder-a' })
+  assert.equal(plan.summary.direction, 'none')
+  assert.equal(plan.summary.pending, 0)
+})
+
+test('同步执行：导回方向下仅本地默认不动，只导回包侧', async () => {
+  const T = 1764800100000
+  const scene = await makeScene('sync-import-skip-local', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' })] }],
+    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' })] }],
+  })
+  await setTime(scene.logs.get(h2.id), T)
+  await setTime(join(scene.exportRoot, 'A', syncFileName('', h3.id)), T + 5000)
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, {
+    workspaceId: 'ws-1',
+    nodeId: 'folder-a',
+  })
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.imported.length, 1)
+  assert.equal(result.exported.length, 0, '导回方向下仅本地不写包')
+  assert.equal(result.skipped.some((item) => item.id === h2.id), true)
 })
 
 test('仅本地选「导回」：可以选中，但执行时什么都不做', async () => {
