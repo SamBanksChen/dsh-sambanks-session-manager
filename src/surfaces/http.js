@@ -158,6 +158,12 @@ function handleAction(webCtx, registry) {
         })
         return sendJson(response, 200, { ok: true, data })
       }
+      if (body.action === 'offload-images') {
+        const data = await executeCapability(registry.get('maintenance.offload-images'), webCtx, {
+          id: ids[0],
+        })
+        return sendJson(response, 200, { ok: true, data })
+      }
       if (body.action === 'rewind') {
         const data = await executeCapability(registry.get('rewind.apply'), webCtx, {
           id: ids[0],

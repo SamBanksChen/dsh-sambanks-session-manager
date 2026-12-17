@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 
 import { createRegistry, executeCapability } from '../src/capabilities/registry.js'
 import { syncCapabilities } from '../src/capabilities/sync.js'
-import { encodeLog } from '../src/kernel/codec.js'
+import { encodeLog, parseLog } from '../src/kernel/codec.js'
 import { syncFileName, shortId } from '../src/kernel/paths.js'
 import { writeStore } from '../src/domain/tree.js'
 
@@ -67,6 +67,7 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
         const events = []
         logs.set(header.id, file)
         created.push(header.id)
+        if (!headers.some((item) => item.id === header.id)) headers.push({ ...header })
         return {
           append: async (batch) => {
             events.push(...batch)
@@ -75,6 +76,32 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
             await writeFile(file, encodeLog({ type: 'session', ...header }, events))
           },
           close: async () => {},
+        }
+      },
+      // 冷会话追加打开：读回已落盘事件，追加到同一份日志（图片省略等原生标记用）。
+      open: async (id, access) => {
+        if (access !== 'write') throw new Error('fake open 只实现 write')
+        const file = logs.get(id)
+        if (!file) throw new Error(`找不到会话 ${id}`)
+        const parsed = parseLog(await readFile(file))
+        const events = parsed.events.map((item) => ({ ...item }))
+        let closed = false
+        return {
+          read: async () => ({ events: events.map((item) => ({ ...item })) }),
+          append: async (batch) => {
+            if (closed) throw new Error('handle closed')
+            for (const item of batch) {
+              if (item.seq !== events.length) throw new Error(`seq 不连续：期望 ${events.length}，收到 ${item.seq}`)
+              events.push({ ...item })
+            }
+          },
+          flush: async () => {
+            await writeFile(file, encodeLog(parsed.header, events))
+          },
+          close: async () => {
+            if (!closed) await writeFile(file, encodeLog(parsed.header, events))
+            closed = true
+          },
         }
       },
     },
@@ -500,6 +527,95 @@ test('同步执行：导回方向下仅本地默认不动，只导回包侧', as
   assert.equal(result.imported.length, 1)
   assert.equal(result.exported.length, 0, '导回方向下仅本地不写包')
   assert.equal(result.skipped.some((item) => item.id === h2.id), true)
+})
+
+/** 历史里带两张图（一条用户消息 + 一条工具结果）的原始日志。 */
+function imageHistory() {
+  const attachment = (name) => ({ attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 1, width: 1, height: 1, name })
+  return [
+    event(0, 'turn/start', { turn: 1 }),
+    { ...event(1, 'user/message', { role: 'user', content: [{ type: 'image', attachment: attachment('upload.png') }, { type: 'text', text: '看图' }] }), surfaceOp: 'append' },
+    { ...event(2, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', id: 'msg-a', content: [{ type: 'tool-call', id: 'call-1', name: 'read_image', arguments: '{}' }] } }), surfaceOp: 'append' },
+    { ...event(3, 'tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: '读到了图' }, { type: 'image', attachment: attachment('preview.png') }] } }), surfaceOp: 'append' },
+    { ...event(4, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', id: 'msg-b', content: [{ type: 'text', text: '完成' }] } }), surfaceOp: 'append' },
+    event(5, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+}
+
+test('同步导回：历史图片全部追加原生省略标记，原事件不动；写包后两边规范一致', async () => {
+  const raw = imageHistory()
+  const scene = await makeScene('sync-image-import', {
+    local: [],
+    packages: [{ header: h2, events: raw }],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(plan.entries.find((item) => item.sessionId === h2.id).status, 'package-only')
+
+  const imported = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(imported.failures.length, 0, JSON.stringify(imported.failures, null, 2))
+  assert.equal(imported.imported.length, 1)
+  assert.equal(imported.imported[0].imagesOffloaded, 2)
+  assert.equal(imported.imported[0].imageMarkerSeq, raw.length)
+
+  const local = parseLog(await readFile(scene.logs.get(h2.id)))
+  assert.deepEqual(local.events.slice(0, raw.length), raw, '原事件必须逐项保持不变')
+  assert.equal(local.events.length, raw.length + 1)
+  const marker = local.events.at(-1)
+  assert.equal(marker.type, 'image/offload')
+  assert.equal(marker.seq, raw.length)
+  assert.deepEqual(marker.data, { targets: [{ seq: 1, imageIndexes: [0] }, { seq: 3, imageIndexes: [0] }] })
+  assert.equal(local.events[1].data.content[0].type, 'image', '持久化的用户图片块仍在')
+  assert.equal(local.events[3].data.message.content[1].type, 'image', '持久化的工具结果图片块仍在')
+
+  const packageRaw = parseLog(await readFile(join(scene.exportRoot, 'A', syncFileName('', h2.id))))
+  assert.equal(packageRaw.events.length, raw.length, '导回本身不改源包')
+  const afterImport = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(afterImport.entries.find((item) => item.sessionId === h2.id).status, 'local-newer', '本地 = 原包 + 追加上标记，前缀关系仍成立')
+
+  const exported = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, { ...args, direction: 'export' })
+  assert.equal(exported.failures.length, 0, JSON.stringify(exported.failures, null, 2))
+  assert.equal(exported.exported.length, 1)
+  const packageFinal = parseLog(await readFile(exported.exported[0].file))
+  assert.deepEqual(packageFinal.events, local.events, '写包后包与本地逐事件一致且带省略标记')
+  const settled = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(settled.entries[0].status, 'same')
+})
+
+test('同步写包：旧本地会话的历史图片先追加省略标记，再写规范包；重复写包不再追加', async () => {
+  const raw = imageHistory()
+  const scene = await makeScene('sync-image-export', {
+    local: [{ header: h2, events: raw }],
+    packages: [],
+  })
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures, null, 2))
+  assert.equal(result.exported.length, 1)
+  assert.equal(result.exported[0].imagesOffloaded, 2)
+
+  const localBytes = await readFile(scene.logs.get(h2.id))
+  assert.equal(localBytes.equals(await readFile(result.exported[0].file)), true, '包与本地字节一致')
+  const local = parseLog(localBytes)
+  assert.deepEqual(local.events.slice(0, raw.length), raw)
+  assert.equal(local.events.at(-1).type, 'image/offload')
+  assert.deepEqual(local.events.at(-1).data.targets, [{ seq: 1, imageIndexes: [0] }, { seq: 3, imageIndexes: [0] }])
+
+  // 继续对话只追加普通事件；包仍是前缀，写包不会重复插标记。
+  const extra = { ...event(raw.length + 1, 'turn/start', { turn: 2 }), surfaceOp: undefined }
+  delete extra.surfaceOp
+  await writeFile(scene.logs.get(h2.id), encodeLog(local.header, [...local.events, extra]))
+  const nextPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(nextPlan.entries[0].status, 'local-newer')
+  const next = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(next.failures.length, 0, JSON.stringify(next.failures, null, 2))
+  assert.equal(next.exported.length, 1)
+  assert.equal(next.exported[0].imagesOffloaded, 0)
+  const packageFinal = parseLog(await readFile(next.exported[0].file))
+  assert.equal(packageFinal.events.length, raw.length + 2)
+  assert.equal(packageFinal.events.filter((item) => item.type === 'image/offload').length, 1)
+  const settled = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(settled.entries[0].status, 'same')
 })
 
 test('仅本地选「导回」：可以选中，但执行时什么都不做', async () => {

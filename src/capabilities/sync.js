@@ -26,6 +26,8 @@ import { parseLog } from '../kernel/codec.js'
 import { recordTransaction } from '../domain/journal.js'
 import { readTranscript } from './transcript.js'
 import { importSessionBuffer } from './import-core.js'
+import { planImageOffload } from '../domain/images.js'
+import { offloadSessionImages } from './image-offload.js'
 
 const PKG_NAME = /\.jsonl(?:\.zstd|\.zst)?$/i
 
@@ -671,10 +673,28 @@ export async function buildSyncPlan(ctx, args) {
   }
 }
 
+/** 导出前看本地是否还有未省略的历史图片；解析不了就交给后续导出流程照常报错。 */
+function hasPendingImages(transcript) {
+  try {
+    return planImageOffload(parseLog(transcript.buffer).events).marker !== null
+  } catch {
+    return false
+  }
+}
+
 async function exportOne(ctx, item, dir, allPackages) {
   await flushLive(ctx, item.sessionId)
-  const transcript = await readTranscript(ctx, item.sessionId)
+  let transcript = await readTranscript(ctx, item.sessionId)
   if (!transcript) throw new Error('找不到日志文件，也没有可取的内存事件')
+  let imagesOffloaded = 0
+  if (hasPendingImages(transcript)) {
+    // 同步写包前把本地也规范成「原文 + 原生省略标记」：包与本地一致，
+    // 机器 A 继续追加后仍是本地前缀更长，不会因为标记位置不同而冲突。
+    const fixed = await offloadSessionImages(ctx, item.sessionId)
+    imagesOffloaded = fixed.newlyOffloaded
+    transcript = await readTranscript(ctx, item.sessionId)
+    if (!transcript) throw new Error('省略历史图片后读不到会话日志')
+  }
   await mkdir(dir, { recursive: true })
   const file = join(dir, syncFileName(item.title, item.sessionId, { subagent: item.origin === 'subagent' }))
   await writeFile(file, transcript.buffer)
@@ -684,8 +704,8 @@ async function exportOne(ctx, item, dir, allPackages) {
     if (resolve(pkg.file) === resolve(file)) continue
     await rm(pkg.file, { force: true }).catch(() => {})
   }
-  await recordTransaction({ op: 'sync-export', id: item.sessionId, file })
-  return { id: item.sessionId, title: item.title, file, bytes: transcript.bytes }
+  await recordTransaction({ op: 'sync-export', id: item.sessionId, file, imagesOffloaded })
+  return { id: item.sessionId, title: item.title, file, bytes: transcript.bytes, imagesOffloaded }
 }
 
 async function importOne(ctx, item, workspacePath, workspace) {
@@ -708,6 +728,8 @@ async function importOne(ctx, item, workspacePath, workspace) {
     file: pkg.file,
     overwritten: result.overwritten,
     events: result.events,
+    imagesOffloaded: result.imagesOffloaded,
+    imageMarkerSeq: result.imageMarkerSeq,
   }
 }
 

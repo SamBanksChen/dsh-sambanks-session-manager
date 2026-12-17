@@ -1,10 +1,10 @@
 # dsh-sambanks-session-manager
 
-DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、提供设置区「会话管理」页、会话导出/导入与同步、回溯/分叉，以及 18 个 `session_*` agent 工具。
+DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、提供设置区「会话管理」页、会话导出/导入与同步、回溯/分叉、历史图片省略，以及 19 个 `session_*` agent 工具。
 
-一套日志内核、一套读模型、一层能力，同时供 agent 工具与图形界面使用。架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，回溯语义见 [docs/REWIND.md](./docs/REWIND.md)，幽灵会话见 [docs/GHOST.md](./docs/GHOST.md)。
+一套日志内核、一套读模型、一层能力，同时供 agent 工具与图形界面使用。架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，回溯语义见 [docs/REWIND.md](./docs/REWIND.md)，幽灵会话见 [docs/GHOST.md](./docs/GHOST.md)，历史图片省略见 [docs/IMAGES.md](./docs/IMAGES.md)。
 
-当前版本 `1.6.0`。以 [MIT 协议](./LICENSE) 开源。
+当前版本 `1.7.0`。以 [MIT 协议](./LICENSE) 开源。
 
 ## 功能
 
@@ -28,9 +28,9 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 **导出 / 导入 / 同步**
 
 - 常规导出（设置页与 `session_export`）：原始日志按会话树路径写到该会话工作区的 `SessionsExport/backup/<文件夹...>/<标题>.jsonl.zstd`；重名才补 id8 或时间戳。这是**唯一的备份入口**，不参与同步，不会被自动导回。
-- 导入：选中若干 `.jsonl.zstd` 文件，指定目标工作区，可选覆盖同 id（直接替换，不备份）；目录导入会还原成会话树文件夹。没有「一口气导入整个 SessionsExport」的入口。
+- 导入：选中若干 `.jsonl.zstd` 文件，指定目标工作区，可选覆盖同 id（直接替换，不备份）；目录导入会还原成会话树文件夹。没有「一口气导入整个 SessionsExport」的入口。导入时把当前上下文里的历史图片全部改用 DSH 原生 `image/offload` 省略（末尾追加一条标记，旧事件不改），详见 [docs/IMAGES.md](./docs/IMAGES.md)。
 - 官网包导入：选择 `deepseek_data-*.zip`，扫描后勾选对话导入（一律新 id，不覆盖）。
-- 同步（右侧栏文件夹/会话右键「同步…」）：只读写 `SessionsExport/<树文件夹...>/` 下的同步包，一个会话一个 `<标题>-<id8>.jsonl.zstd`。按包内会话 id 配对，**单项状态看内容不看文件时间**：会话日志只追加，包内容是本地前缀 → 本机较新；本地内容是包前缀 → 包较新；内容一致 → 一致；互不为前缀 → 「两侧都改过」。
+- 同步（右侧栏文件夹/会话右键「同步…」）：只读写 `SessionsExport/<树文件夹...>/` 下的同步包，一个会话一个 `<标题>-<id8>.jsonl.zstd`。按包内会话 id 配对，**单项状态看内容不看文件时间**：会话日志只追加，包内容是本地前缀 → 本机较新；本地内容是包前缀 → 包较新；内容一致 → 一致；互不为前缀 → 「两侧都改过」。导回与写包都会消除历史图片：导回在本地追加原生省略标记（本地随即成为本地较新，写包一次后一致）；写包前若本地还有未省略的图片，先给本地打标再写包，包与本地一致。已一致的旧原始日志不会被计划阶段改写，需要时用 `session_offload-images` 显式修复。
 - **自动判断只定默认行为**：一次同步只给一个整体默认方向（写包 / 导回），不出现「混合」。判定顺序：先看两边都有且不一致的项（本机较新 / 包较新 / 两侧都改过），取其中修改时间最晚的一侧；没有这类项（或它们全部一致）时，看只有一边有的项（仅本地 / 仅包），同样取修改时间更晚的一侧；时间相同或读不到时间固定写包；完全没有待同步项时为 `none`。这个方向只是默认值，可用 `direction` 参数显式指定，也可在面板里逐项改。
 - **每项默认动作服从整体方向**：写包方向下未一致项默认写包、仅包默认删包（当本地已删的过期包处理）；导回方向下未一致项默认导回、仅本地默认不动。**单个会话/包与整体方向不符时只能由用户决定**——自动判断不会替它反向；反向只能来自用户的逐项覆盖（`overrides`）或显式指定的方向。
 - 面板把每张卡片整块涂成方向色（蓝=写包、青=导回；删包只有按钮是红的），点一行就在两个方向间切换；动作列固定不随默认方向重排：第一列写包（仅包项为删包，删除是写包的一种特定形式），第二列导回；顶部「全部」的两个按钮位于行内两列正上方（全部写包 / 全部导回）。导回没有「删本地」的对应动作，因为同步机制删除本地会话不安全。反向只发生在两侧都有同 id 的项上（写包 ↔ 导回、删包 ↔ 导回）；仅本地没有包，「导回」按钮照常可选（只为和其他行对齐），但选了就是不执行——这一项等于不动，也不会删本地。与整体方向不符的项，执行前要再点一次确认。同步不会单独删掉本地会话。
@@ -53,7 +53,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 ```pwsh
 # 在工作区根目录
 plugin_manager → install_bundle
-# target: <工作区>\modules\dsh-sambanks-session-manager-1.6.0.tgz
+# target: <工作区>\modules\dsh-sambanks-session-manager-1.7.0.tgz
 ```
 
 从源码安装（克隆本仓库后）：
@@ -90,6 +90,7 @@ pnpm pack                  # 产出 dsh-sambanks-session-manager-<版本>.tgz
 | `session_doctor` | 自检头行 / seq 稠密 / 种子 cut / 半删目录 / 树悬空节点 |
 | `session_gc` | 幽灵报告（两类，只读）：磁盘幽灵 + 悬空子会话登记（父日志登记了、子会话已不在） |
 | `session_gc-clean` | 按显式 ids 清理幽灵（不留备份）：删幽灵目录 / 抹掉父日志里的悬空登记并全量重编号，失败用内存里的原文写回；父会话还加载在内存里时默认拒绝，`detach=true` 先卸载再改 |
+| `session_offload-images` | 显式修复旧会话：给指定会话追加 DSH 原生 `image/offload` 标记，把当前上下文里的历史图片全部改成文字占位（只追加、不改旧事件，永久生效、重复调用幂等；运行中的会话拒绝） |
 
 > 按文件选择的「导入」和同步（`/sync-plan`、`/sync-apply`）只走 GUI，不注册成 agent 工具：agent 拿到一批文件没法逐个挑，误操作会一口气读入大量老会话。
 
@@ -111,7 +112,7 @@ pnpm pack                  # 产出 dsh-sambanks-session-manager-<版本>.tgz
 $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 
 & $node build.mjs     # 构建浏览器半 → client/client.js
-& $node --test        # 50 项（含同步方向前缀判定/默认方向、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
+& $node --test        # 58 项（含同步方向前缀判定/默认方向、历史图片原生省略、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
 ```
 
 改客户端后必须重新构建，不要直接改 `client/client.js`。
@@ -121,14 +122,15 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 ```text
 index.js                  装配：能力表 → 工具面 + HTTP 面
 src/kernel/               L0 编解码 / 头行 / 标记 / 种子-cut / 路径
-src/domain/               L1 索引 / 总览 / 轮次 / 轮次图 / 谱系 / 树 / 回溯规划
-src/capabilities/         L2 注册表 + 21 条能力（含只走 GUI 的导入与同步）
+src/domain/               L1 索引 / 总览 / 轮次 / 轮次图 / 谱系 / 树 / 回溯规划 / 图片省略规划
+src/capabilities/         L2 注册表 + 22 条能力（含只走 GUI 的导入与同步、图片省略修复）
 src/surfaces/             L3 agent 工具 + /api/session-manager/*
 client/src/               L4 浏览器半源码（settings / sidebar / sync / rewind / ui / api / styles）
 client/client.js          L4 打包产物（唯一发布文件）
 build.mjs                 esbuild 打包脚本
 docs/REWIND.md            回溯/分叉规范
 docs/GHOST.md             幽灵会话规范（磁盘幽灵 + 悬空子会话登记）
+docs/IMAGES.md            历史图片省略（原生 image/offload 标记与同步语义）
 test/                     日志格式兼容探查 + 真实日志回归 + 数据保证 + 客户端冒烟
 ```
 
@@ -138,5 +140,6 @@ test/                     日志格式兼容探查 + 真实日志回归 + 数据
 - 不做置顶/收藏（交给会话树）、跨工作区移动会话、完整家族版本树。
 - 同步只做「按会话 id / 包」的镜像：单项状态由事件前缀判定（追加关系），不靠 mtime；整体默认方向先看两边都有且不一致的项、再看单边项，按最新修改时间取一侧（同分写包，无待同步项为 `none`）。默认动作服从整体方向；单个会话/包与方向不符只能由用户逐项改或用 `direction` 指定。
 - 不 `import` DSH 包、不猴补宿主服务；所有能力经 `ctx` 注入。
+- 历史图片只做「省略」不做「补回」：省略永久生效，原始图片事件仍保留；需要真实图片继续作为上下文时不要标记该会话。
 - 回溯不能同 id 重建**活**会话，所以活会话的不可逆回溯一律用新 id 顶替（其 agent 注册项会保留到 DSH 重启或插件重载）；冷会话走同 id 原地截断。
 - 回溯只编辑纯文本，带附件的消息强制走分叉；上下文预算检查、同家族运行中轮次扫描尚未实现。

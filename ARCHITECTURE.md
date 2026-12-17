@@ -105,6 +105,7 @@ graph BT
 | `turns.js` | `extractTurns`、`blocksText`、`clip` | 事件流折成轮次投影，全模块唯一实现 |
 | `turn-tree.js` | `buildTurnTree` | 家族轮次 DAG（前缀去重、分叉、ghost、当前路径） |
 | `rewind.js` | `closedTurns`、`findTargetTurn`、`targetUserMessage`、`findTargetByMessageId`、`isRewindNotice`、`sanitizeRewindNotices`、`branchChildren`、`targetUserText`、`hasUnsupportedContent`、`countPriorRewinds`、`rewindNotice`、`buildRewindSeed` | 回溯/分叉的纯规划：定轮、算边界、拼 seed 与标记 |
+| `images.js` | `IMAGE_OFFLOAD_TYPE`、`currentSurfaceNodes`、`existingImageOffloads`、`planImageOffload` | 历史图片省略规划：按 `surfaceOp` 折叠当前节点，收集 `user/message` 与 `tool/result` 的未省略图片，生成一条原生 `image/offload` 事件（`targets:[{seq,imageIndexes}]`）；不改旧事件 |
 
 ### 4.1 会话记录（`buildIndex().sessions[]`）
 
@@ -179,7 +180,7 @@ executeCapability(capability, ctx, args, exec)
 
 异常一律 `throw`，不设错误码。
 
-### 5.2 能力清单（21 条，其中 18 条注册为 agent 工具）
+### 5.2 能力清单（22 条，其中 19 条注册为 agent 工具）
 
 | id | 工具名 | 输入 | 输出要点 | 副作用 |
 | --- | --- | --- | --- | --- |
@@ -204,6 +205,7 @@ executeCapability(capability, ctx, args, exec)
 | `maintenance.gc-report` | `gc` | `limit?` | `{knownCount, scannedCount, ghostCount, ghosts[], danglingCount, dangling[]}` | 无；`dangling[]` 每项 `{parentId, parentTitle, childId, label, name, mode, seq, registeredAt, restorable, copies[]}` |
 | `maintenance.doctor` | `doctor` | — | `{checked, scanned, issueCount, issues[], treeIssues[], transactions[]}` | 无 |
 | `maintenance.gc-clean` | `gc-clean` | `ids`, `detach?` | `{cleaned[], rewritten[], detached[], failures[]}` | 磁盘幽灵：删目录、清投影缓存/记账/树节点；悬空登记：剔除 → 全量重编号 → 回写 → 自校验，失败用内存原文写回；不留备份 |
+| `maintenance.offload-images` | `offload-images` | `id` | `{ok, id, mode:'live'\|'disk', addedEvents, markerSeq, totalImages, alreadyOffloaded, newlyOffloaded, remainingImages}` | 显式修复：给当前上下文里的全部未省略图片追加一条 DSH 原生 `image/offload`（活会话 `Session.append`+flush；冷会话 `sessionPersistence.open(id,'write')`+flush）；只追加不改旧事件、幂等、永久生效；运行中拒绝；HTTP 面 `POST /action {action:'offload-images',ids:[id]}` 同能力 |
 
 `tree.mutate` 的 `op` 取值：`createFolder` / `rename` / `delete` / `move` / `moveMany` / `addSession` / `removeSession` / `color` / `view`。`view` 写侧栏视图偏好（`sort`、`showArchived`），与 `color` 一样不需要 `workspaceId`。
 
@@ -218,6 +220,7 @@ executeCapability(capability, ctx, args, exec)
 | `readTranscript(ctx, id)` | `capabilities/transcript.js` | 返回 `{buffer, bytes, source: 'file' \| 'memory', mtimeMs}`；文件不存在时用内存事件经 `encodeLog` 重新编码 |
 | `importSessionBuffer(ctx, options)` | `capabilities/import-core.js` | 把一份日志字节重放成会话（保留 id/谱系/isSeeded、重算 cut、可覆盖并保留树位置） |
 | `placeInWorkspace(ctx, workspace, id, folders, {keepNode})` | `capabilities/import-core.js` | 挂工作区 + 写树；`keepNode` 时已有树节点原样保留 |
+| `offloadSessionImages(ctx, id)` | `capabilities/image-offload.js` | 对单个会话规划并追加原生 `image/offload` 标记；返回追加序号/计数，已全部省略时不写；被导入、同步写包与显式工具共用 |
 
 ### 5.4 同步语义
 
@@ -234,12 +237,13 @@ executeCapability(capability, ctx, args, exec)
 - **执行**：`export` 写包（`<标题>-<id8>.jsonl.zstd`，并清掉同一 id 的旧包文件）；`import` 用原 id 原地重建（`keepPlacement` 保留树位置，`keepPackages` 保住正在导入的那个包）；`drop-package` 直接删该 id 的包（含改名残留）。都不写备份。运行中的会话会被删除管线拒绝并记入 `failures[]`。
 - **子会话**：顶层会话的后代（`origin === 'subagent'`）随父会话一起比对，包放父会话所在文件夹；以 `children[]` 携带。父会话有动作时子会话跟随（`followsParent`），父会话 `same` 时才用自己的默认动作；子会话的单独覆盖与反向同样只能由用户决定（`noop` 继承/覆盖解析成 `skip`）。
 - **目录越界**：范围内的目录若解析到 `SessionsExport/backup/`（即树文件夹恰好叫 `backup`）直接报错，要求改名。
+- **历史图片省略**：`importSessionBuffer` 写入前调用 `planImageOffload`，把当前 surface 上全部未省略图片并入一条原生 `image/offload` 事件接在原事件末尾（原事件不改，seq 稠密）。同步写包 `exportOne` 若发现本地还有未省略图片，先调用 `offloadSessionImages` 给本地追加标记并 flush，再写包；包与本地字节一致。导回后本地是「原包 + 标记」，原包仍是前缀，状态从 `package-only`/`package-newer` 收敛为 `local-newer`，写包一次后 `same`。已被判 `same` 的未净化旧原始日志不在计划阶段改写，由写包或显式修复处理。详见 [docs/IMAGES.md](./docs/IMAGES.md)。
 
 ## 6. L3 表面层
 
 ### 6.1 装配
 
-`index.js` 导出 `name`、`inject = []`、`apply(ctx, config)`；工具前缀常量 `DEFAULT_TOOL_PREFIX = 'session_'`，`config.toolPrefix` 可覆盖。`apply` 按顺序：建注册表 → 合并 11 个能力工厂（21 条）→ 逐条注册 → `ctx.inject(['tools'], …)` 注册工具面（跳过 `agentTool:false`）、`ctx.inject(['webServer'], …)` 在 `webCtx.effect` 内注册路由。
+`index.js` 导出 `name`、`inject = []`、`apply(ctx, config)`；工具前缀常量 `DEFAULT_TOOL_PREFIX = 'session_'`，`config.toolPrefix` 可覆盖。`apply` 按顺序：建注册表 → 合并 12 个能力工厂（22 条）→ 逐条注册 → `ctx.inject(['tools'], …)` 注册工具面（跳过 `agentTool:false`）、`ctx.inject(['webServer'], …)` 在 `webCtx.effect` 内注册路由。
 
 ### 6.2 工具面
 
@@ -399,6 +403,7 @@ window.__ModuleLoader__.load({ id: '<package name>', factory: (require) => { /* 
 | I8 | 每个事实只有一个写入方：标题经 `sessionTitle` / `sessionController.rename`，归档经 `workspaceRegistry`，树归属只在本模块 storages |
 | I9 | 同步包按 `header.id` 唯一：一个会话在 `SessionsExport` 下只有一个包；导出时清掉同 id 的旧文件名，导入一律覆盖同 id 会话 |
 | I10 | 改写会话日志只有一个入口（`gc-clean` 抹悬空子会话登记）：先读原文进内存 → 剔除登记 → 全量重编号 seq 并重映射 `sourceEventSeqs`/`messageSeqs`/`requestSeq` → 回写 → 重读自校验，失败用内存原文写回；日志只有这一个写入口 |
+| I11 | 历史图片省略只追加 DSH 原生 `image/offload`，不改写原始消息事件、不删除附件；仅覆盖当前 surface 节点，序号为消息内图片块的零基序号；导入/同步导回/同步写包全部走同一 planner，已省略的位置绝不重复标记 |
 
 ## 9. 构建、测试与验证
 
@@ -417,7 +422,8 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 | 兼容性探查 | 客户端契约：`__ModuleLoader__` 装载、`apply` 的 slot/菜单注册、首屏渲染 | `test/bundle-smoke.mjs` |
 | 数据保证 | 会话树存储：节点原样搬运、防环、`index` 插入与重排、颜色校验、删文件夹不连坐 | `test/tree.test.mjs` |
 | 数据保证 | 删除管线：删目录 → 摘工作区登记，运行中拒删，不写备份，同步包保留（`keepPackages: false` 才删） | `test/delete.test.mjs` |
-| 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定、整体默认方向（两边不一致项按最新 mtime / 单边项按最新 mtime / 同分写包 / 全一致 none）、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」 | `test/sync.test.mjs` |
+| 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定、整体默认方向（两边不一致项按最新 mtime / 单边项按最新 mtime / 同分写包 / 全一致 none）、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」；导回/写包自动追加原生图片省略标记且不破坏前缀语义 | `test/sync.test.mjs` |
+| 数据保证 | 历史图片省略：当前 surface 的用户/工具图片规划、原生事件形状、已有标记去重与幂等、replace 遮蔽节点排除、冷会话 write 句柄追加 + flush、活会话 `Session.append` + flush、显式工具注册 | `test/images.test.mjs` |
 | 数据保证 | 幽灵：磁盘幽灵报告与清理、悬空子会话登记报告（含可还原副本与 `parentLive`）、改写父日志（剔除登记 → 全量重编号并重映射 seq 引用 → 备份 → 重读自校验）、运行中/已加载会话拒绝与 `detach` 卸载、幂等 | `test/maintenance.test.mjs` |
 
 发布物打包：只装 `package.json`、`cordis.patch.yml`、`index.js`、`README.md`、`ARCHITECTURE.md`、`docs/`、`src/`、`client/client.js`，用 `tar -czf` 打成 tgz，经 `plugin_manager.install_bundle` 安装。
@@ -428,13 +434,14 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 index.js                  装配：能力表 → 工具面 + HTTP 面
 cordis.patch.yml          bundle 插入声明
 src/kernel/               L0 编解码 / 头行 / 标记 / 种子-cut / 路径
-src/domain/               L1 索引 / 总览 / 轮次 / 轮次图 / 谱系 / 树 / 回溯规划 / 事务 / 悬空登记
-src/capabilities/         L2 注册表 + 21 条能力 + 共享工具
+src/domain/               L1 索引 / 总览 / 轮次 / 轮次图 / 谱系 / 树 / 回溯规划 / 图片省略规划 / 事务 / 悬空登记
+src/capabilities/         L2 注册表 + 22 条能力 + 共享工具（含 image-offload 追加与修复）
 src/surfaces/             L3 tools.js + http.js
 client/src/               L4 源码（settings / sidebar / sync / rewind / ui / api / buses / styles）
 client/client.js          L4 打包产物（唯一发布文件）
 build.mjs                 esbuild 打包脚本
 docs/REWIND.md            回溯与分叉的接口与标记规范
 docs/GHOST.md             幽灵会话规范（磁盘幽灵 + 悬空子会话登记）
+docs/IMAGES.md            历史图片省略规范（原生 image/offload、同步前缀语义）
 test/                     单测 + 真实日志回归 + 客户端冒烟
 ```

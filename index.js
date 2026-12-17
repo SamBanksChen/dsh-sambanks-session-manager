@@ -23,6 +23,7 @@ import { maintenanceCapabilities } from './src/capabilities/maintenance.js'
 import { treeCapabilities } from './src/capabilities/tree.js'
 import { rewindCapabilities } from './src/capabilities/rewind.js'
 import { rewindTreeCapabilities } from './src/capabilities/rewind-tree.js'
+import { imageCapabilities } from './src/capabilities/image-offload.js'
 import { registerTools } from './src/surfaces/tools.js'
 import { registerRoutes } from './src/surfaces/http.js'
 
@@ -53,6 +54,7 @@ export function apply(ctx, config = {}) {
     ...treeCapabilities(),
     ...rewindCapabilities(),
     ...rewindTreeCapabilities(),
+    ...imageCapabilities(),
   ]
   for (const capability of capabilities) registry.register(capability)
 

@@ -10,7 +10,9 @@
  *   - 同 id 已存在时默认新建副本（新 id）；`overwrite: true` 时先备份并删除
  *     原会话再用原 id 重建，`keepPlacement: true` 保留它在工作区树里的位置；
  *   - 子智能体会话只导入日志与谱系：不挂工作区、不写会话树；
- *   - 事件 seq 必须稠密，宁可拒绝也不改 seq。
+ *   - 事件 seq 必须稠密，宁可拒绝也不改 seq；
+ *   - 历史图片一律在末尾追加 DSH 原生 image/offload 标记（文字占位、不改旧事件），
+ *     已省略的不会重复标记，见 docs/IMAGES.md。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -20,6 +22,7 @@ import { optionalService, requireService } from '../domain/index.js'
 import { checkLog, computeCut } from '../kernel/seed.js'
 import { normalizeHeader } from '../kernel/header.js'
 import { parseLog } from '../kernel/codec.js'
+import { planImageOffload } from '../domain/images.js'
 import {
   ensureFolderPath,
   makeSessionNode,
@@ -140,7 +143,7 @@ export async function placeInWorkspace(ctx, workspace, sessionId, folders, optio
  *   keepPlacement?: boolean,
  *   op?: string
  * }} options
- * @returns {Promise<object>} 导入结果（id/copied/overwritten/events/cut/attached/tree/header）
+ * @returns {Promise<object>} 导入结果（id/copied/overwritten/events/imagesOffloaded/imageMarkerSeq/cut/attached/tree/header）
  */
 export async function importSessionBuffer(ctx, options) {
   const {
@@ -158,6 +161,11 @@ export async function importSessionBuffer(ctx, options) {
   const header = parsed.header
   const check = checkLog(header, parsed.events)
   if (!check.ok) throw new Error(`日志校验失败：${check.errors.join('；')}`)
+
+  // 导入/导回统一把历史图片改成 DSH 原生省略标记：只在末尾追加一条
+  // image/offload，原事件不改。包是本地前缀 + 这条标记，同步仍按追加判定。
+  const offload = planImageOffload(parsed.events)
+  const events = offload.marker === null ? parsed.events : [...parsed.events, offload.marker]
 
   const originalId = typeof header.id === 'string' && header.id.length > 0 ? header.id : `session-${randomUUID()}`
   const existing = await persistence.stat(originalId).catch(() => undefined)
@@ -183,7 +191,7 @@ export async function importSessionBuffer(ctx, options) {
     }
   }
 
-  const cut = computeCut(parsed.events)
+  const cut = computeCut(events)
   const normalized = normalizeHeader({
     type: 'session',
     version: typeof header.version === 'number' ? header.version : 4,
@@ -209,7 +217,7 @@ export async function importSessionBuffer(ctx, options) {
     nextHeader.isSeeded ? { inheritedEventCount: cut } : undefined,
   )
   try {
-    if (parsed.events.length > 0) await handle.append(parsed.events)
+    if (events.length > 0) await handle.append(events)
     await handle.flush()
   } finally {
     await handle.close()
@@ -221,7 +229,16 @@ export async function importSessionBuffer(ctx, options) {
     nextHeader.origin === 'subagent'
       ? { attached: false, tree: false }
       : await placeInWorkspace(ctx, workspace, id, folders, { keepNode: keepPlacement && overwritten })
-  await recordTransaction({ op, id, from: file, folders, copied, overwritten })
+  await recordTransaction({
+    op,
+    id,
+    from: file,
+    folders,
+    copied,
+    overwritten,
+    imagesOffloaded: offload.newlyOffloaded,
+    ...(offload.marker ? { imageMarkerSeq: offload.marker.seq } : {}),
+  })
   try {
     ctx.emit('api-session/added', {
       sessionId: id,
@@ -242,7 +259,9 @@ export async function importSessionBuffer(ctx, options) {
     folders,
     copied,
     overwritten,
-    events: parsed.events.length,
+    events: events.length,
+    imagesOffloaded: offload.newlyOffloaded,
+    imageMarkerSeq: offload.marker ? offload.marker.seq : null,
     cut: nextHeader.isSeeded ? cut : null,
     attached: placement.attached,
     tree: placement.tree,

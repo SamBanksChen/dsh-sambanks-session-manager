@@ -78,6 +78,8 @@ export function importCapabilities() {
               copied: result.copied,
               overwritten: result.overwritten,
               events: result.events,
+              imagesOffloaded: result.imagesOffloaded,
+              imageMarkerSeq: result.imageMarkerSeq,
               cut: result.cut,
               attached: result.attached,
               tree: result.tree,
