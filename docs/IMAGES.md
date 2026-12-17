@@ -39,6 +39,7 @@
 | 同步导回（`backup.sync-import`） | 同上，走同一个 `importSessionBuffer`；源同步包不改。导回后本地 = 原包事件 + 一条标记，原包仍是本地前缀 |
 | 同步写包（`backup.sync-export`） | 本地还有未省略图片时，先给本地会话追加一条标记并 flush，再把规范日志写进包；包与本地一致。没有待标记图片时不写会话 |
 | 显式修复 `session_offload-images` / HTTP `action=offload-images` | 用于升级前已经落在本机的会话。活会话走 `Session.append` + `sessions.flush`；冷会话用 `sessionPersistence.open(id,'write')` 追加 + flush；正在运行的会话拒绝 |
+| 回溯/分叉 `session_rewind` | 原生省略事件只追加在尾部，截到较早轮次时可能落在被删区间。`buildRewindSeed` 与 `buildInPlaceTail` 都在生成的尾部（继承 cut 与 `session-manager/rewind` 之后）重新规划：保留上下文仍有未省略图片就补一条原生标记；前缀里已经覆盖保留图片的标记不重复。新会话 seed 的 `imageMarkerSeq`、原地尾部的 `imageMarkerSeq` 给出补标位置 |
 
 ## 同步语义
 
@@ -51,4 +52,6 @@
 
 ## 验收
 
-`test/images.test.mjs` 覆盖规划、幂等、surface 遮蔽、冷/活会话追加；`test/sync.test.mjs` 覆盖导回追加、写包规范、再写包不重复与前缀判定。真实会话在 `session-5101654a-9953-47e4-b1c6-96968560ddd9` 上验证：24 张历史图片压缩成一条标记，原始事件不变。
+`test/images.test.mjs` 覆盖规划、幂等、surface 遮蔽、冷/活会话追加、回溯 seed 与原地截断补标；`test/sync.test.mjs` 覆盖导回追加、写包规范、再写包不重复与前缀判定。
+
+真实会话回归：`session-5101654a` 首次修复后又被回溯两次，旧版回溯把尾部标记连同被删轮次一起截掉，新分支因此复现缺图；1.7.1 起回溯重新规划。当前活跃分支已在 `session-c2c5a5d5-a7f5-4164-864d-f800370ccee7` 上通过活会话 `Session.append` 追加 `seq 927` 标记（24 张），原始事件不变。

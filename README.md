@@ -4,7 +4,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 
 一套日志内核、一套读模型、一层能力，同时供 agent 工具与图形界面使用。架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，回溯语义见 [docs/REWIND.md](./docs/REWIND.md)，幽灵会话见 [docs/GHOST.md](./docs/GHOST.md)，历史图片省略见 [docs/IMAGES.md](./docs/IMAGES.md)。
 
-当前版本 `1.7.0`。以 [MIT 协议](./LICENSE) 开源。
+当前版本 `1.7.1`。以 [MIT 协议](./LICENSE) 开源。
 
 ## 功能
 
@@ -45,6 +45,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 - 最近一轮 + 活会话：源会话内容留在内存里（不落盘）后删除源会话，用新 id 顶替其位置，失败时按原样写回；更早轮次或带附件的消息：保留源会话，新 id 从目标轮之前开始。
 - 新分支是独立会话（不写 `parentSession`），直接打开，原提问填进输入框但不自动发送。
 - 完整语义、边界与失败恢复见 [docs/REWIND.md](./docs/REWIND.md)。
+- **回溯保留历史图片省略**：原生 `image/offload` 是追加在日志尾部的，截到较早轮次时可能随被删区间一起截掉。生成 seed 或原地截断尾部时都会按保留的上下文重新规划：保留的图片仍未省略就补一条新的原生标记（已省略的不重复），不会因回溯后缺图再次报错。新分支的标记位于继承 cut 与 `session-manager/rewind` 标记之后，seq 仍稠密。
 
 ## 安装
 
@@ -53,7 +54,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 ```pwsh
 # 在工作区根目录
 plugin_manager → install_bundle
-# target: <工作区>\modules\dsh-sambanks-session-manager-1.7.0.tgz
+# target: <工作区>\modules\dsh-sambanks-session-manager-1.7.1.tgz
 ```
 
 从源码安装（克隆本仓库后）：
@@ -112,7 +113,7 @@ pnpm pack                  # 产出 dsh-sambanks-session-manager-<版本>.tgz
 $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 
 & $node build.mjs     # 构建浏览器半 → client/client.js
-& $node --test        # 58 项（含同步方向前缀判定/默认方向、历史图片原生省略、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
+& $node --test        # 61 项（含同步方向前缀判定/默认方向、历史图片原生省略及回溯保活、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
 ```
 
 改客户端后必须重新构建，不要直接改 `client/client.js`。

@@ -104,7 +104,7 @@ graph BT
 | `overview.js` | `isSessionTreeRow`、`buildOverview` | 工作区 → 会话的聚合读模型（侧栏与设置页共用） |
 | `turns.js` | `extractTurns`、`blocksText`、`clip` | 事件流折成轮次投影，全模块唯一实现 |
 | `turn-tree.js` | `buildTurnTree` | 家族轮次 DAG（前缀去重、分叉、ghost、当前路径） |
-| `rewind.js` | `closedTurns`、`findTargetTurn`、`targetUserMessage`、`findTargetByMessageId`、`isRewindNotice`、`sanitizeRewindNotices`、`branchChildren`、`targetUserText`、`hasUnsupportedContent`、`countPriorRewinds`、`rewindNotice`、`buildRewindSeed` | 回溯/分叉的纯规划：定轮、算边界、拼 seed 与标记 |
+| `rewind.js` | `closedTurns`、`findTargetTurn`、`targetUserMessage`、`findTargetByMessageId`、`isRewindNotice`、`sanitizeRewindNotices`、`branchChildren`、`targetUserText`、`hasUnsupportedContent`、`countPriorRewinds`、`rewindNotice`、`buildRewindSeed`、`buildInPlaceTail` | 回溯/分叉的纯规划：定轮、算边界、拼 seed 与标记；尾部被截掉的图片省略标记按保留上下文重新规划并返回 `imageMarkerSeq` |
 | `images.js` | `IMAGE_OFFLOAD_TYPE`、`currentSurfaceNodes`、`existingImageOffloads`、`planImageOffload` | 历史图片省略规划：按 `surfaceOp` 折叠当前节点，收集 `user/message` 与 `tool/result` 的未省略图片，生成一条原生 `image/offload` 事件（`targets:[{seq,imageIndexes}]`）；不改旧事件 |
 
 ### 4.1 会话记录（`buildIndex().sessions[]`）
@@ -403,7 +403,7 @@ window.__ModuleLoader__.load({ id: '<package name>', factory: (require) => { /* 
 | I8 | 每个事实只有一个写入方：标题经 `sessionTitle` / `sessionController.rename`，归档经 `workspaceRegistry`，树归属只在本模块 storages |
 | I9 | 同步包按 `header.id` 唯一：一个会话在 `SessionsExport` 下只有一个包；导出时清掉同 id 的旧文件名，导入一律覆盖同 id 会话 |
 | I10 | 改写会话日志只有一个入口（`gc-clean` 抹悬空子会话登记）：先读原文进内存 → 剔除登记 → 全量重编号 seq 并重映射 `sourceEventSeqs`/`messageSeqs`/`requestSeq` → 回写 → 重读自校验，失败用内存原文写回；日志只有这一个写入口 |
-| I11 | 历史图片省略只追加 DSH 原生 `image/offload`，不改写原始消息事件、不删除附件；仅覆盖当前 surface 节点，序号为消息内图片块的零基序号；导入/同步导回/同步写包全部走同一 planner，已省略的位置绝不重复标记 |
+| I11 | 历史图片省略只追加 DSH 原生 `image/offload`，不改写原始消息事件、不删除附件；仅覆盖当前 surface 节点，序号为消息内图片块的零基序号；导入/同步导回/同步写包/回溯 seed/原地回溯全部走同一 planner，已省略的位置绝不重复标记；回溯截掉尾部旧标记时必须按保留上下文补标，不能让分支带着未省略的历史图片继续 |
 
 ## 9. 构建、测试与验证
 
@@ -423,7 +423,7 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 | 数据保证 | 会话树存储：节点原样搬运、防环、`index` 插入与重排、颜色校验、删文件夹不连坐 | `test/tree.test.mjs` |
 | 数据保证 | 删除管线：删目录 → 摘工作区登记，运行中拒删，不写备份，同步包保留（`keepPackages: false` 才删） | `test/delete.test.mjs` |
 | 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定、整体默认方向（两边不一致项按最新 mtime / 单边项按最新 mtime / 同分写包 / 全一致 none）、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」；导回/写包自动追加原生图片省略标记且不破坏前缀语义 | `test/sync.test.mjs` |
-| 数据保证 | 历史图片省略：当前 surface 的用户/工具图片规划、原生事件形状、已有标记去重与幂等、replace 遮蔽节点排除、冷会话 write 句柄追加 + flush、活会话 `Session.append` + flush、显式工具注册 | `test/images.test.mjs` |
+| 数据保证 | 历史图片省略：当前 surface 的用户/工具图片规划、原生事件形状、已有标记去重与幂等、replace 遮蔽节点排除、冷会话 write 句柄追加 + flush、活会话 `Session.append` + flush、显式工具注册；回溯 seed 与原地截断在旧标记被截掉后补标、已有标记不重复、seq/cut 自洽 | `test/images.test.mjs` |
 | 数据保证 | 幽灵：磁盘幽灵报告与清理、悬空子会话登记报告（含可还原副本与 `parentLive`）、改写父日志（剔除登记 → 全量重编号并重映射 seq 引用 → 备份 → 重读自校验）、运行中/已加载会话拒绝与 `detach` 卸载、幂等 | `test/maintenance.test.mjs` |
 
 发布物打包：只装 `package.json`、`cordis.patch.yml`、`index.js`、`README.md`、`ARCHITECTURE.md`、`docs/`、`src/`、`client/client.js`，用 `tar -czf` 打成 tgz，经 `plugin_manager.install_bundle` 安装。

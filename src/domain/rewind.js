@@ -3,6 +3,7 @@
  */
 
 import { blocksText, extractTurns } from './turns.js'
+import { planImageOffload } from './images.js'
 import { createMarker } from '../kernel/markers.js'
 
 /** 已结束轮次（有 turn/start 与 turn/end）。 */
@@ -129,6 +130,10 @@ export function rewindNotice(targetTurn, removedTurns) {
  * systemPrompt.section。前缀里旧版 notice 会被降级成可忽略标记，避免
  * 二次回溯把历史冲突提示继续带进新分支。
  *
+ * 历史图片的原生 `image/offload` 也是追加在日志尾部的；截断到较早轮次时，
+ * 它可能落在被删区间里，而保留的轮次仍有图片。这里在前缀 + 标记之后再规划
+ * 一条原生省略（已省略的不重复），新分支不会因为截掉旧标记而重新读取缺图。
+ *
  * @param {object} input
  * @param {object[]} input.events 源事件
  * @param {object} input.target 目标轮
@@ -171,17 +176,22 @@ export function buildRewindSeed({
     seq: markerSeq,
     time: now,
   })
+  const offload = planImageOffload(seed, { now })
+  const imageMarkerSeq = offload.marker ? offload.marker.seq : null
+  if (offload.marker) seed.push(offload.marker)
   return {
     seed,
     inheritedEventCount: prefix.length,
     prefixLength: prefix.length,
     markerSeq,
+    imageMarkerSeq,
   }
 }
 
 /**
  * 原地回溯（冷会话同 id 截断）：保留目标轮之前的原始事件（seq 不变、不重新编号、
- * 不插 `session/end-seed`），只在末尾追加一条 replace 标记。
+ * 不插 `session/end-seed`），在末尾追加一条 replace 标记；若保留的上下文里还有
+ * 未省略的图片，再追加一条原生 `image/offload`（原标记落在被删区间时靠它兜底）。
  *
  * 与 `buildRewindSeed` 的差别：那条路给**新会话**造种子，所以要降级旧 notice、
  * 补继承 cut、把所有 seq 从 0 重排；同 id 原地截断保留的仍是同一份日志前缀，
@@ -195,7 +205,7 @@ export function buildRewindSeed({
  * @param {number} input.removedTurns 删除轮数
  * @param {string} [input.sessionId] 会话 id（写进标记）
  * @param {number} [input.now] 时间戳
- * @returns {{ events: object[], boundary: number, markerSeq: number }}
+ * @returns {{ events: object[], boundary: number, markerSeq: number, imageMarkerSeq: number|null }}
  */
 export function buildInPlaceTail({
   events, target, targetEventSeq, count, removedTurns, sessionId, now = Date.now(),
@@ -206,28 +216,33 @@ export function buildInPlaceTail({
     throw new Error('目标轮之前的日志前缀不是连续事件')
   }
   const markerSeq = prefix.length
+  const next = [
+    ...prefix,
+    {
+      ...createMarker('rewind', {
+        kind: 'replace',
+        count,
+        targetTurn: target.turn,
+        targetEventSeq: Number.isInteger(targetEventSeq) ? targetEventSeq : target.startSeq,
+        removedTurns,
+        removedEvents: events.length - target.startSeq,
+        // 原地回溯不换 id：不写 `sourceSessionId` / `replaces`，否则会被
+        // 轮次图与幽灵扫描当成「指向自己的分支」。
+        ...(typeof sessionId === 'string' ? { inPlaceOf: sessionId } : {}),
+        source: 'ui',
+        inPlace: true,
+      }),
+      seq: markerSeq,
+      time: now,
+    },
+  ]
+  const offload = planImageOffload(next, { now })
+  const imageMarkerSeq = offload.marker ? offload.marker.seq : null
+  if (offload.marker) next.push(offload.marker)
   return {
-    events: [
-      ...prefix,
-      {
-        ...createMarker('rewind', {
-          kind: 'replace',
-          count,
-          targetTurn: target.turn,
-          targetEventSeq: Number.isInteger(targetEventSeq) ? targetEventSeq : target.startSeq,
-          removedTurns,
-          removedEvents: events.length - target.startSeq,
-          // 原地回溯不换 id：不写 `sourceSessionId` / `replaces`，否则会被
-          // 轮次图与幽灵扫描当成「指向自己的分支」。
-          ...(typeof sessionId === 'string' ? { inPlaceOf: sessionId } : {}),
-          source: 'ui',
-          inPlace: true,
-        }),
-        seq: markerSeq,
-        time: now,
-      },
-    ],
+    events: next,
     boundary: markerSeq,
     markerSeq,
+    imageMarkerSeq,
   }
 }

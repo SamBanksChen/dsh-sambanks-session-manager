@@ -11,6 +11,8 @@ import { join } from 'node:path'
 import { currentSurfaceNodes, existingImageOffloads, planImageOffload } from '../src/domain/images.js'
 import { offloadSessionImages, imageCapabilities } from '../src/capabilities/image-offload.js'
 import { createRegistry } from '../src/capabilities/registry.js'
+import { buildInPlaceTail, buildRewindSeed } from '../src/domain/rewind.js'
+import { checkDenseSeq, computeCut } from '../src/kernel/seed.js'
 
 function attachment(name) {
   return { attachmentId: `sha256:${'b'.repeat(64)}`, mediaType: 'image/jpeg', bytes: 10, width: 2, height: 3, name }
@@ -176,6 +178,117 @@ test('图片省略执行：活会话走 Session.append 并等待 flush，不打�
   assert.deepEqual(events.at(-1).data.targets, [{ seq: 1, imageIndexes: [0] }, { seq: 3, imageIndexes: [0, 1] }])
   assert.equal((await offloadSessionImages(ctx, id)).addedEvents, 0)
   assert.equal(flushed, 1)
+})
+
+/** 第 1 轮带图（seq 0..5），第 2 轮纯文本（seq 6..9）。 */
+function twoTurns() {
+  return [
+    ...baseEvents(),
+    { type: 'turn/start', seq: 6, time: 7, data: { turn: 2 } },
+    { type: 'user/message', seq: 7, time: 8, data: { role: 'user', content: [{ type: 'text', text: '第二轮' }] }, surfaceOp: 'append' },
+    { type: 'assistant/message', seq: 8, time: 9, data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '答' }] } }, surfaceOp: 'append' },
+    { type: 'turn/end', seq: 9, time: 10, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+}
+
+test('回溯 seed：截掉尾部图片省略标记时，为保留的历史图片补一条原生省略', () => {
+  const raw = twoTurns()
+  const repaired = [...raw, planImageOffload(raw, { now: 100 }).marker]
+  assert.equal(repaired.at(-1).type, 'image/offload')
+  const plan = buildRewindSeed({
+    events: repaired,
+    target: { turn: 2, startSeq: 6, endSeq: 9 },
+    targetEventSeq: 7,
+    mode: 'replace',
+    count: 1,
+    removedTurns: 1,
+    sourceSessionId: 'session-old',
+    replaces: 'session-old',
+    now: 999,
+  })
+  assert.equal(plan.prefixLength, 6)
+  assert.equal(plan.markerSeq, 7)
+  assert.equal(plan.imageMarkerSeq, 8, '原生标记接在 end-seed 与回溯标记之后')
+  assert.equal(plan.seed.length, 9)
+  assert.deepEqual(plan.seed.slice(0, 6), raw.slice(0, 6), '保留前缀原样不动，被删区的旧图片标记不保留')
+  assert.equal(plan.seed[6].type, 'session/end-seed')
+  assert.equal(plan.seed[7].type, 'session-manager/rewind')
+  assert.equal(plan.seed[8].type, 'image/offload')
+  assert.deepEqual(plan.seed[8].data.targets, [{ seq: 1, imageIndexes: [0] }, { seq: 3, imageIndexes: [0, 1] }])
+  assert.equal(checkDenseSeq(plan.seed).ok, true)
+  assert.equal(computeCut(plan.seed), 6)
+  assert.equal(planImageOffload(plan.seed).marker, null, '新 seed 已全部省略，再次回溯不会叠标记')
+})
+
+test('回溯 seed：保留前缀里已有省略标记时不重复补', () => {
+  const raw = twoTurns()
+  const canonical = [...raw, planImageOffload(raw, { now: 100 }).marker]
+  // 已带标记的规范日志继续长出新的一轮（seq 11..14）。
+  canonical.push(
+    { type: 'turn/start', seq: 11, time: 12, data: { turn: 3 } },
+    { type: 'user/message', seq: 12, time: 13, data: { role: 'user', content: [{ type: 'text', text: '第三轮' }] }, surfaceOp: 'append' },
+    { type: 'assistant/message', seq: 13, time: 14, data: { turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '答' }] } }, surfaceOp: 'append' },
+    { type: 'turn/end', seq: 14, time: 15, data: { turn: 3, reason: { kind: 'completed' } } },
+  )
+  const plan = buildRewindSeed({
+    events: canonical,
+    target: { turn: 3, startSeq: 11, endSeq: 14 },
+    targetEventSeq: 12,
+    mode: 'fork',
+    count: 0,
+    removedTurns: 1,
+    now: 999,
+  })
+  assert.equal(plan.imageMarkerSeq, null)
+  assert.equal(plan.seed.length, 13, '前缀 11 + end-seed + rewind 标记，不再多一条')
+  assert.equal(plan.seed.some((item) => item.type === 'image/offload'), true)
+  assert.equal(plan.seed.filter((item) => item.type === 'image/offload').length, 1)
+})
+
+test('原地回溯：保留的图片有省略标记时照常追加，旧标记被截掉也能补回', () => {
+  const raw = twoTurns()
+  const repaired = [...raw, planImageOffload(raw, { now: 100 }).marker]
+  const tail = buildInPlaceTail({
+    events: repaired,
+    target: { turn: 2, startSeq: 6, endSeq: 9 },
+    targetEventSeq: 7,
+    count: 1,
+    removedTurns: 1,
+    sessionId: 'session-in-place',
+    now: 999,
+  })
+  assert.equal(tail.boundary, 6, 'boundary 仍指向回溯标记')
+  assert.equal(tail.markerSeq, 6)
+  assert.equal(tail.imageMarkerSeq, 7)
+  assert.equal(tail.events.length, 8)
+  assert.deepEqual(tail.events.slice(0, 6), raw.slice(0, 6))
+  assert.equal(tail.events[6].type, 'session-manager/rewind')
+  assert.equal(tail.events[7].type, 'image/offload')
+  assert.deepEqual(tail.events[7].data.targets, [{ seq: 1, imageIndexes: [0] }, { seq: 3, imageIndexes: [0, 1] }])
+  assert.equal(checkDenseSeq(tail.events).ok, true)
+  assert.equal(planImageOffload(tail.events).marker, null)
+
+  // 保留前缀里已经带有原生标记（没有落在被删区）：原地截断不重复追加。
+  const firstTurn = raw.slice(0, 6)
+  const canonical = [
+    ...firstTurn,
+    planImageOffload(firstTurn, { now: 100 }).marker,
+    { type: 'turn/start', seq: 7, time: 8, data: { turn: 2 } },
+    { type: 'user/message', seq: 8, time: 8, data: { role: 'user', content: [{ type: 'text', text: '第二轮' }] }, surfaceOp: 'append' },
+    { type: 'turn/end', seq: 9, time: 9, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const keep = buildInPlaceTail({
+    events: canonical,
+    target: { turn: 2, startSeq: 7, endSeq: 9 },
+    targetEventSeq: 8,
+    count: 1,
+    removedTurns: 1,
+    now: 999,
+  })
+  assert.equal(keep.imageMarkerSeq, null)
+  assert.equal(keep.events.filter((item) => item.type === 'image/offload').length, 1)
+  assert.equal(keep.events.at(-1).type, 'session-manager/rewind')
+  assert.equal(checkDenseSeq(keep.events).ok, true)
 })
 
 test('显式修复工具已注册，空 id 拒绝', async () => {
