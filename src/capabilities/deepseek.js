@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { inflateRawSync } from 'node:zlib'
 import { optionalService, requireService } from '../domain/index.js'
+import { samePath, workspacePathOf } from '../kernel/paths.js'
 import { ensureFolderPath, makeSessionNode, readStore, removeSessionNodes, setTreeOf, treeOf, withTreeLock, writeStore } from '../domain/tree.js'
 import { recordTransaction } from '../domain/journal.js'
 import { callerCwd } from './shared.js'
@@ -197,7 +198,7 @@ async function workspaceOf(ctx, path) {
   } catch {
     // 退回 list。
   }
-  return (registry.list?.() || []).find((workspace) => workspace.path === path) || null
+  return (registry.list?.() || []).find((workspace) => samePath(workspacePathOf(registry, workspace), path)) || null
 }
 
 async function createSession(ctx, file, targetCwd, workspace) {

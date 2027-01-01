@@ -107,3 +107,29 @@ export function samePath(left, right) {
   const norm = (value) => value.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
   return norm(left) === norm(right)
 }
+
+/**
+ * 工作区主目录（兼容 DSH 0.4 前后的两种 Workspace 形态）。
+ *
+ * DSH 0.4 起 `Workspace` 不再带 `path` 字段：主目录挂在它默认的 environment 上，
+ * 用 `registry.environments.mainDirectory(workspace.defaultEnvironmentId)` 取；
+ * 旧宿主仍直接给 `workspace.path`。两处都拿不到就返回空串，由调用方报不可用。
+ *
+ * @param {object|undefined} registry workspaceRegistry 服务
+ * @param {object|null|undefined} workspace 工作区实体
+ * @returns {string}
+ */
+export function workspacePathOf(registry, workspace) {
+  if (!workspace) return ''
+  if (typeof workspace.path === 'string' && workspace.path.length > 0) return workspace.path
+  const environments = registry && registry.environments
+  if (!environments || typeof environments.mainDirectory !== 'function') return ''
+  const id = workspace.defaultEnvironmentId
+  if (typeof id !== 'string' || id.length === 0) return ''
+  try {
+    const path = environments.mainDirectory(id)
+    return typeof path === 'string' ? path : ''
+  } catch {
+    return ''
+  }
+}

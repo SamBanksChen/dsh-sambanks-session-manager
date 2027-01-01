@@ -10,9 +10,9 @@
 
 ## 发版流程
 
-bump `package.json` + README 版本 → `node build.mjs` → 校验构建可复现（重跑后 `client/client.js` 哈希不变）→ `node --test` → `pnpm pack` → tgz 拷到 `modules/`、`latest/download` 用的无版本名副本放 `.build/` → commit / tag / `gh release create`（同时传两个文件）→ 老 tgz 移进 `.build/archive/`。
+bump `package.json` + README 版本 → 宿主契约自检 `scripts/host-contract.cjs`（DSH 升级后必须先跑，见 README「开发」）→ `node build.mjs` → 校验构建可复现（重跑后 `client/client.js` 哈希不变）→ `node --test` → `pnpm pack` → tgz 拷到 `modules/`、`latest/download` 用的无版本名副本放 `.build/` → commit / tag / `gh release create`（同时传两个文件）→ 老 tgz 移进 `.build/archive/`。
 
-- 最新：GitHub Release `v1.6.0`（2026-12-15）挂了两个 tgz：带版本号的 `dsh-sambanks-session-manager-1.6.0.tgz`，和**不带版本号**的 `dsh-sambanks-session-manager.tgz`（专供 `releases/latest/download/` 不失效）。以后每次发版两个名字都要传。
+- 最新：GitHub Release `v1.7.4`（2027-01-02）挂了两个 tgz：带版本号的 `dsh-sambanks-session-manager-1.7.4.tgz`，和**不带版本号**的 `dsh-sambanks-session-manager.tgz`（专供 `releases/latest/download/` 不失效）。以后每次发版两个名字都要传。
 
 ## npm
 

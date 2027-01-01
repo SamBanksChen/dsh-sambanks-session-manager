@@ -79,6 +79,7 @@ inheritedEventCount = 原日志的 computeCut（seeded 会话）
 
 - 原地路径拒绝落在继承前缀里的目标轮（`target.startSeq <= 原 cut`）：截掉 `session/end-seed` 会让 `isSeeded=true` 的日志直接非法。
 - 分叉与替换（新 id）都创建独立根会话：`meta` 不写 `parentSession`。
+- 新 id 的发布会话：DSH 0.4 起 `agents.create()` 只允许空会话，带 seed 会报 `AGENT_INVALID_OPTIONS`；先 `sessionData.create(header, { seed, inheritedEventCount })` 建可写会话数据，再 `agents.createFromData(data, { agentOptions, setup })`。旧宿主没有 `sessionData` 服务时退回 `agents.create({ sessionId, seed, inheritedEventCount, meta, ... })`。新会话头 `isSeeded: true`、`delegationDepth: 0`，不写 `type`（`type: 'session'` 只是落盘日志行包装）。
 - 原地路径不改 `meta`：头行（id/createdAt/isSeeded/cwd/agentPreset）沿用原日志，只把事件换成 `tail`。
 - 活会话 replace：先创建独立新会话，再删除源会话；树节点、工作区、标题、颜色迁回源位置。
 - `meta.cwd`、`agentPreset`、`delegationDepth` 从源会话或前缀继承；`origin` 不伪装成 `subagent`。

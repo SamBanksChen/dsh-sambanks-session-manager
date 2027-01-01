@@ -228,9 +228,9 @@ executeCapability(capability, ctx, args, exec)
 
 - **配对**：以包内 `header.id` 为准（不是文件名）。同一 id 有多个包时取 mtime 最新的一份；文件夹范围里「本地不存在的包」才作为「仅包」候选。
 - **一致判定**：内容指纹 = 事件数组 + 除 `cwd` 外的头字段（id / createdAt / isSeeded / delegationDepth / parentSession / origin / agentPreset）。导入会按目标工作区重写 `cwd`，所以不比原始字节。
-- **单项状态判定**：会话日志只追加，因此比较两侧事件的**前缀关系**：包内容是本地前缀 → `local-newer`；本地内容是包前缀 → `package-newer`；互不为前缀 → `conflict`；指纹相同 → `same`。这一步不看 mtime。
+- **单项状态判定**：会话日志只追加，比较前先去掉尾部连续的 `session/end-seed` 恢复标记（DSH 打开/恢复会话时会在日志尾追加它，不代表内容变化），再比较两侧事件的**前缀关系**：包内容是本地前缀 → `local-newer`；本地内容是包前缀 → `package-newer`；互不为前缀 → `conflict`；指纹相同 → `same`。这一步不看 mtime。
 - **条目状态**：`same` / `local-newer` / `package-newer` / `local-only` / `package-only` / `conflict`。
-- **整体方向（只给默认行为）**：`directionOf()` 每次只返回一个默认方向（`export` / `import`，没有 `mixed`；无待同步项时 `none`），自动判断只定默认值、不替用户决定。判定顺序：先看两边都有且不一致的项（`local-newer` / `package-newer` / `conflict`），有就用它们；没有（或它们全部一致）才看单边项（`local-only` / `package-only`）。候选项按「更新那一侧」的文件 mtime 取最晚的一项：`local-newer` / `local-only` 取本机，`package-newer` / `package-only` 取包，`conflict` 取两侧较晚者；时间相同或读不到时间固定 `export`。`summary.suggested` 是自动方向，`summary.direction` 是最终方向（显式 `direction` 优先）。
+- **整体方向（只给默认行为）**：`directionOf()` 每次只返回一个默认方向（`export` / `import`，没有 `mixed`；无待同步项时 `none`），自动判断只定默认值、不替用户决定。判定顺序：先看两边都有且不一致的项（`local-newer` / `package-newer` / `conflict`），有就用它们；没有（或它们全部一致）才看单边项（`local-only` / `package-only`）。候选项按「更新那一侧」的**最后真实内容事件时间**（`local.contentTimeMs` / `package.contentTimeMs`，去掉尾部恢复标记后的最后一条事件 `time`，不是文件 mtime）取最晚的一项：`local-newer` / `local-only` 取本机，`package-newer` / `package-only` 取包，`conflict` 取两侧较晚者；时间相同或读不到时间固定 `export`。`summary.suggested` 是自动方向，`summary.direction` 是最终方向（显式 `direction` 优先）。文件 mtime 只用于同 id 多包时选最新包（兜底），不参与方向与面板时间显示。
 - **默认动作**：`defaultAction(status, direction)` 全部服从整体方向：`same` → `skip`；`local-only` 在 `import` 方向下 → `skip`（没包可导，不动），否则 `export`；`package-only` 在 `export` 方向下 → `drop-package`，否则 `import`；`local-newer` / `package-newer` / `conflict` 一律 `import`（导回方向）或 `export`（写包方向）。**单个会话/包与整体方向不符时只能由用户决定改向**：自动判断不会为该项生成反向动作，反向只能来自用户的逐项 `overrides` 或显式 `direction`。
 - **可选动作**：见 `ACTIONS`，列序固定、不随方向重排：第一列写包（`local-newer` / `package-newer` / `conflict` / `local-only` 为 `export`；`package-only` 为 `drop-package`——删除是写包的一种特定形式），第二列导回（`import`）。`local-only` 的第二项 `import` 标 `noop: true`（包里没有东西：UI 上可选，`resolveAction` 把它解析成 `skip`，执行时什么都不做）；**同步不会单独删本地会话**，`import` 只在同 id 两侧都存在时替换本地（`keepPackages`），所以导回没有「删本地」的对应动作。每项的默认动作由 `defaultAction` 字段给出（动作数组顺序只表示列序，不表示默认）。`reversed` 只标记用户改动后与默认动作不同的项（`skip` 不算），反向执行要二次确认（GUI 两段式按钮），`summary.reversed` 给出反向项数。`overrides`（`{会话 id: action}`）只改当次执行，非法值回落默认。
 - **删除类动作**：只有 `drop-package`（真删包，不留备份）。
@@ -422,7 +422,7 @@ $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\nod
 | 兼容性探查 | 客户端契约：`__ModuleLoader__` 装载、`apply` 的 slot/菜单注册、首屏渲染 | `test/bundle-smoke.mjs` |
 | 数据保证 | 会话树存储：节点原样搬运、防环、`index` 插入与重排、颜色校验、删文件夹不连坐 | `test/tree.test.mjs` |
 | 数据保证 | 删除管线：删目录 → 摘工作区登记，运行中拒删，不写备份，同步包保留（`keepPackages: false` 才删） | `test/delete.test.mjs` |
-| 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定、整体默认方向（两边不一致项按最新 mtime / 单边项按最新 mtime / 同分写包 / 全一致 none）、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」；导回/写包自动追加原生图片省略标记且不破坏前缀语义 | `test/sync.test.mjs` |
+| 数据保证 | 同步：包命名、按 id 配对、单项事件前缀判定（忽略尾部 `session/end-seed` 恢复标记）、整体默认方向（两边不一致项按最新真实内容时间 / 单边项按最新真实内容时间 / 同分写包 / 全一致 none）、文件 mtime 不参与方向、默认动作服从方向、动作列固定（第一列写包/删包、第二列导回）、仅本地在导回方向下不动、冲突、删包真删、导回不删源包、子会话跟随父会话、删会话后包保留并显示为「仅包」；导回/写包自动追加原生图片省略标记且不破坏前缀语义 | `test/sync.test.mjs` |
 | 数据保证 | 历史图片省略：当前 surface 的用户/工具图片规划、原生事件形状、已有标记去重与幂等、replace 遮蔽节点排除、冷会话 write 句柄追加 + flush、活会话 `Session.append` + flush、显式工具注册；回溯 seed 与原地截断在旧标记被截掉后补标、已有标记不重复、seq/cut 自洽 | `test/images.test.mjs` |
 | 数据保证 | 幽灵：磁盘幽灵报告与清理、悬空子会话登记报告（含可还原副本与 `parentLive`）、改写父日志（剔除登记 → 全量重编号并重映射 seq 引用 → 备份 → 重读自校验）、运行中/已加载会话拒绝与 `detach` 卸载、幂等 | `test/maintenance.test.mjs` |
 

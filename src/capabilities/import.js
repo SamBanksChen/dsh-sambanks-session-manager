@@ -10,7 +10,7 @@
 
 import { basename, isAbsolute, resolve } from 'node:path'
 import { optionalService, requireService } from '../domain/index.js'
-import { samePath } from '../kernel/paths.js'
+import { samePath, workspacePathOf } from '../kernel/paths.js'
 import { callerCwd } from './shared.js'
 import { collectLogFiles, importLogFile, LOG_NAME, workspaceOf } from './import-core.js'
 
@@ -53,7 +53,7 @@ export function importCapabilities() {
         const base = basename(source)
         const sourceIsFile = LOG_NAME.test(base)
         const registryWorkspaces = registry && typeof registry.list === 'function' ? registry.list() || [] : []
-        const isWorkspaceRoot = registryWorkspaces.some((item) => samePath(item.path, source))
+        const isWorkspaceRoot = registryWorkspaces.some((item) => samePath(workspacePathOf(registry, item), source))
         const prefix = sourceIsFile || base.toLowerCase() === 'sessionsexport' || isWorkspaceRoot ? [] : [base]
         const files = sourceIsFile ? [{ file: source, folders: [] }] : await collectLogFiles(source, prefix)
         if (files.length === 0) throw new Error(`在 ${source} 下没有找到 .jsonl.zstd 导出文件`)

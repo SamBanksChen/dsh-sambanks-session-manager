@@ -7,7 +7,7 @@
 
 import { buildIndex, optionalService } from './index.js'
 import { readStore, sessionColors, treeOf, viewOf } from './tree.js'
-import { samePath } from '../kernel/paths.js'
+import { samePath, workspacePathOf } from '../kernel/paths.js'
 
 /**
  * 会话是否该出现在「工作区 / 会话」列表里。
@@ -40,7 +40,7 @@ export async function buildOverview(ctx) {
 
   const used = new Set()
   const grouped = workspaces.map((workspace) => {
-    const path = typeof workspace.path === 'string' ? workspace.path : ''
+    const path = workspacePathOf(registry, workspace)
     const sessions = visible.filter((row) => {
       if (row.workspaceId && workspace.id && row.workspaceId === workspace.id) return true
       return samePath(row.cwd, path)

@@ -4,12 +4,14 @@
  * 约定：
  *   - 包 = `SessionsExport/<树文件夹...>/<标题>-<id8>.jsonl.zstd`，一个会话一份；
  *     配对以**包内 header.id** 为准，标题/文件夹改名后仍能认出来。
- *   - 单项状态看内容：会话日志只追加，比较两侧事件的前缀关系——
+ *   - 单项状态看内容：会话日志只追加，先去掉尾部 `session/end-seed` 恢复标记（DSH 打开/恢复
+ *     会话时就会追加它，不代表内容变化），再比较两侧事件的前缀关系——
  *       包内容是本地前缀 → local-newer；本地内容是包前缀 → package-newer；
  *       互不为前缀 → conflict；内容指纹（事件 + 除 cwd 外的头字段）相同 → same。
  *   - 一次同步只有一个默认方向（写包 / 导回，不出现「混合」）：自动判断只定默认行为，
  *     单个会话/包与整体方向不符时只能由用户决定（显式 `direction` 或逐项 `overrides`）。
- *     directionOf() 见函数注释；非一致项的默认动作全部跟方向走。
+ *     directionOf() 用两侧最后一条真实内容事件的时间判断，不用文件 mtime；
+ *     非一致项的默认动作全部跟方向走。
  *   - 动作：export 写包；import 覆盖本地；drop-package 直接删包；skip 不动。
  *     **所有动作都不再自己留备份**：删除就是删除，备份是用户显式「导出」的事。
  *   - 子会话不单独决策：父会话定了动作，子会话跟随（父会话一致时才用自己的动作）。
@@ -21,7 +23,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import { buildIndex, optionalService } from '../domain/index.js'
 import { findNode, folderPathOfSession, readStore, treeOf } from '../domain/tree.js'
-import { backupDir, exportDir, samePath, sanitizeTitle, shortId, syncFileName } from '../kernel/paths.js'
+import { backupDir, exportDir, samePath, sanitizeTitle, shortId, syncFileName, workspacePathOf } from '../kernel/paths.js'
 import { parseLog } from '../kernel/codec.js'
 import { recordTransaction } from '../domain/journal.js'
 import { readTranscript } from './transcript.js'
@@ -33,6 +35,25 @@ const PKG_NAME = /\.jsonl(?:\.zstd|\.zst)?$/i
 
 function hashOf(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
+}
+
+/**
+ * 去掉尾部连续的 `session/end-seed`（恢复标记）。
+ * DSH 打开/恢复会话（resume/restore）时会向日志追加一条这种标记，
+ * 它不代表用户内容变化：同步比较、默认方向与时间显示都不能把它算进去。
+ */
+function withoutResumeMarkers(events) {
+  if (!Array.isArray(events)) return events
+  let end = events.length
+  while (end > 0 && events[end - 1] && events[end - 1].type === 'session/end-seed') end -= 1
+  return end === events.length ? events : events.slice(0, end)
+}
+
+/** 真实内容最后一条事件的时间（events 应已去掉尾部恢复标记）。 */
+function contentTimeOf(events) {
+  if (!Array.isArray(events) || events.length === 0) return 0
+  const last = events[events.length - 1]
+  return last && Number.isFinite(last.time) ? last.time : 0
 }
 
 /**
@@ -51,7 +72,7 @@ function contentHashOf(header, events) {
         parentSession: header.parentSession || null,
         origin: header.origin === 'subagent' ? 'subagent' : null,
         agentPreset: header.agentPreset || null,
-        events,
+        events: withoutResumeMarkers(events),
       }),
     ),
   )
@@ -113,7 +134,7 @@ async function flushLive(ctx, id) {
   }
 }
 
-/** 只取时间/体积；内存会话按「现在」算，导出方向一定赢。 */
+/** 只取文件时间/体积（读不到日志时的兜底；不参与默认方向判断）。 */
 async function localStamp(ctx, id) {
   const persistence = optionalService(ctx, 'sessionPersistence')
   if (persistence && typeof persistence.stat === 'function') {
@@ -141,13 +162,14 @@ async function localBytes(ctx, id) {
   let events = null
   try {
     const parsed = parseLog(transcript.buffer)
-    hash = contentHashOf(parsed.header, parsed.events)
-    events = parsed.events
+    events = withoutResumeMarkers(parsed.events)
+    hash = contentHashOf(parsed.header, events)
   } catch {
     // 坏日志不参与「内容一致」判定，按冲突处理。
   }
   return {
     mtimeMs: transcript.mtimeMs,
+    contentTimeMs: contentTimeOf(events),
     bytes: transcript.bytes,
     hash,
     events,
@@ -180,13 +202,15 @@ async function scanPackages(root) {
         const parsed = parseLog(buffer)
         const header = parsed.header
         if (typeof header.id !== 'string' || header.id.length === 0) continue
+        const content = withoutResumeMarkers(parsed.events)
         found.push({
           file: full,
           name: entry.name,
           folders: foldersOfFile(root, full),
           mtimeMs: info.mtimeMs,
+          contentTimeMs: contentTimeOf(content),
           bytes: buffer.length,
-          hash: contentHashOf(header, parsed.events),
+          hash: contentHashOf(header, content),
           id: header.id,
           parentSession: typeof header.parentSession === 'string' && header.parentSession.length > 0 ? header.parentSession : null,
           origin: header.origin === 'subagent' ? 'subagent' : 'normal',
@@ -254,17 +278,17 @@ const ACTIONS = {
   ],
 }
 
-/** 这一项指向哪一侧更新，以及那次更新的文件时间。 */
+/** 这一项指向哪一侧更新，以及那次真实内容更新的时间（不含恢复标记与文件 mtime）。 */
 function newerSideOf(item) {
-  const localAt = Number.isFinite(item.local && item.local.mtimeMs) ? item.local.mtimeMs : 0
-  const packageAt = Number.isFinite(item.package && item.package.mtimeMs) ? item.package.mtimeMs : 0
+  const localAt = Number.isFinite(item.local && item.local.contentTimeMs) ? item.local.contentTimeMs : 0
+  const packageAt = Number.isFinite(item.package && item.package.contentTimeMs) ? item.package.contentTimeMs : 0
   if (item.status === 'local-only' || item.status === 'local-newer') return { side: 'export', at: localAt }
   if (item.status === 'package-only' || item.status === 'package-newer') return { side: 'import', at: packageAt }
-  // conflict：内容上分不出谁新，按文件时间取更晚的一侧；相同按写包。
+  // conflict：内容上分不出谁新，按最后真实内容事件的时间取更晚的一侧；相同按写包。
   return packageAt > localAt ? { side: 'import', at: packageAt } : { side: 'export', at: localAt }
 }
 
-/** 候选里谁的修改时间最新就跟谁；时间相同（或读不到时间）固定写包。 */
+/** 候选里谁的真实内容事件时间最新就跟谁；时间相同（或读不到时间）固定写包。 */
 function latestSideOf(items) {
   let best = null
   for (const item of items) {
@@ -282,10 +306,10 @@ function latestSideOf(items) {
 
 /**
  * 一个范围里的整体方向（只给默认动作的初始建议，不是硬规则；错了用户可在面板里改）。
- *   1. 两边都有内容且不一致的项（本地较新 / 包较新 / 冲突）：取其中修改时间最晚的一侧；
+ *   1. 两边都有内容且不一致的项（本地较新 / 包较新 / 冲突）：取其中最后真实内容事件时间最晚的一侧；
  *   2. 没有这类项（或它们全部一致）：看只有一边有的项（仅本地 / 仅包），同样取更晚的一侧；
  *   3. 什么都没有 → none（没有要同步的内容）。
- * 时间相同或读不到时间时固定写包。
+ * 时间相同或读不到时间时固定写包。文件 mtime 与尾部 `session/end-seed` 恢复标记不参与。
  */
 function directionOf(items) {
   const paired = items.filter(
@@ -362,12 +386,13 @@ function withSubagents(row, byId, childrenOf) {
 }
 
 async function describePair(ctx, row, pkg) {
-  const local = pkg ? await localBytes(ctx, row.id) : null
+  // 本地总是读一次内容：仅本地项也要用「最后真实内容事件时间」参与默认方向判断，而不是文件 mtime。
+  const local = await localBytes(ctx, row.id)
   const stamp = local ? null : await localStamp(ctx, row.id)
   const localInfo = local
-    ? { mtimeMs: local.mtimeMs, bytes: local.bytes, live: row.live === true }
+    ? { mtimeMs: local.mtimeMs, contentTimeMs: local.contentTimeMs, bytes: local.bytes, live: row.live === true }
     : stamp
-      ? { mtimeMs: stamp.mtimeMs, bytes: stamp.bytes, live: row.live === true }
+      ? { mtimeMs: stamp.mtimeMs, contentTimeMs: 0, bytes: stamp.bytes, live: row.live === true }
       : null
   let status = 'same'
   if (pkg && local) {
@@ -375,7 +400,7 @@ async function describePair(ctx, row, pkg) {
     let packageEvents = null
     if (!(local.hash && pkg.hash && local.hash === pkg.hash)) {
       try {
-        packageEvents = parseLog(await readFile(pkg.file)).events
+        packageEvents = withoutResumeMarkers(parseLog(await readFile(pkg.file)).events)
       } catch {
         packageEvents = null
       }
@@ -390,7 +415,14 @@ async function describePair(ctx, row, pkg) {
     ...trimSession(row),
     local: localInfo,
     package: pkg
-      ? { mtimeMs: pkg.mtimeMs, bytes: pkg.bytes, file: pkg.file, name: pkg.name, folders: pkg.folders }
+      ? {
+          mtimeMs: pkg.mtimeMs,
+          contentTimeMs: pkg.contentTimeMs,
+          bytes: pkg.bytes,
+          file: pkg.file,
+          name: pkg.name,
+          folders: pkg.folders,
+        }
       : null,
     status,
   }
@@ -418,11 +450,11 @@ export async function buildSyncPlan(ctx, args) {
   const workspace =
     (workspaceId ? workspaces.find((item) => item.id === workspaceId) : null) ||
     (row ? workspaces.find((item) => item.id === row.workspaceId) : null) ||
-    (row ? workspaces.find((item) => samePath(item.path, row.cwd)) : null)
-  if (!workspace || typeof workspace.path !== 'string' || workspace.path.length === 0) {
+    (row ? workspaces.find((item) => samePath(workspacePathOf(registry, item), row.cwd)) : null)
+  const workspacePath = workspacePathOf(registry, workspace)
+  if (!workspace || workspacePath.length === 0) {
     throw new Error('会话所属工作区不可用，无法同步')
   }
-  const workspacePath = workspace.path
   const tree = treeOf(store, workspace.id)
   const overrides = normalizeOverrides(args.overrides)
   const requestedDirection = args.direction === 'export' || args.direction === 'import' ? args.direction : null
@@ -529,7 +561,7 @@ export async function buildSyncPlan(ctx, args) {
         live: false,
         origin: 'subagent',
         local: null,
-        package: { mtimeMs: chosen.mtimeMs, bytes: chosen.bytes, file: chosen.file, name: chosen.name, folders: chosen.folders },
+        package: { mtimeMs: chosen.mtimeMs, contentTimeMs: chosen.contentTimeMs, bytes: chosen.bytes, file: chosen.file, name: chosen.name, folders: chosen.folders },
         status: 'package-only',
         folderTitles: folderPath,
       })
@@ -550,7 +582,7 @@ export async function buildSyncPlan(ctx, args) {
         live: false,
         origin: 'normal',
         local: null,
-        package: { mtimeMs: newest.mtimeMs, bytes: newest.bytes, file: newest.file, name: newest.name, folders: newest.folders },
+        package: { mtimeMs: newest.mtimeMs, contentTimeMs: newest.contentTimeMs, bytes: newest.bytes, file: newest.file, name: newest.name, folders: newest.folders },
         status: 'package-only',
         folderTitles: newest.folders,
         exportDir: scope.dir,
@@ -566,7 +598,7 @@ export async function buildSyncPlan(ctx, args) {
           live: false,
           origin: 'subagent',
           local: null,
-          package: { mtimeMs: childPkg.mtimeMs, bytes: childPkg.bytes, file: childPkg.file, name: childPkg.name, folders: childPkg.folders },
+          package: { mtimeMs: childPkg.mtimeMs, contentTimeMs: childPkg.contentTimeMs, bytes: childPkg.bytes, file: childPkg.file, name: childPkg.name, folders: childPkg.folders },
           status: 'package-only',
           folderTitles: newest.folders,
         })

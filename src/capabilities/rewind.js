@@ -202,6 +202,32 @@ async function rewriteLog(ctx, header, events, inheritedEventCount) {
 }
 
 /**
+ * 建一个带 seed 的新 id 会话（fork / 活会话 replace 用）。
+ *
+ * DSH 0.4 起 `agents.create()` 只建空会话，带种子会报 `AGENT_INVALID_OPTIONS`；
+ * 历史种子的正确路径是先 `sessionData.create(header, { seed, inheritedEventCount })`
+ * 生成可写会话数据，再 `agents.createFromData(data, ...)` 发布 Agent。
+ * 旧版没有 sessionData 服务时退回 `agents.create({ seed, ... })`。
+ *
+ * @param {object} ctx 插件上下文
+ * @param {{ sessionId: string, header: object, seed: object[], inheritedEventCount: number, agentOptions?: object, setup?: Function }} input
+ */
+async function createSeededChild(ctx, { sessionId, header, seed, inheritedEventCount, agentOptions, setup }) {
+  const agents = requireService(ctx, 'agents')
+  const sessionData = optionalService(ctx, 'sessionData')
+  if (sessionData && typeof sessionData.create === 'function' && typeof agents.createFromData === 'function') {
+    const data = await sessionData.create(header, { seed, inheritedEventCount })
+    return agents.createFromData(data, { agentOptions, setup })
+  }
+  const meta = {
+    isSeeded: true,
+    ...(typeof header.cwd === 'string' ? { cwd: header.cwd } : {}),
+    ...(typeof header.agentPreset === 'string' ? { agentPreset: header.agentPreset } : {}),
+  }
+  return agents.create({ sessionId, seed, inheritedEventCount, meta, agentOptions, setup })
+}
+
+/**
  * 原地回溯：冷会话（`sessions.get(id)` 为空）在同 id 上截断重建。
  *
  * 前置：`record` 已在内存里（含完整事件），源会话不在 `ctx.agents`/`ctx.sessions`。
@@ -487,14 +513,17 @@ async function applyRewind(ctx, args) {
       }
     }
   }
-  const meta = {
+  const newId = `session-${randomUUID()}`
+  const header = {
+    version: 4,
+    id: newId,
+    createdAt: Date.now(),
     isSeeded: true,
+    // 与 DSH 原生 fork 一致：分支是独立根会话，不写 parentSession；顶层委托深度为 0。
+    delegationDepth: 0,
     ...(typeof record.header.cwd === 'string' ? { cwd: record.header.cwd } : {}),
-    // 与 DSH 原生 fork 一致：分支是独立根会话，不写 parentSession / delegationDepth。
     ...(typeof record.header.agentPreset === 'string' ? { agentPreset: record.header.agentPreset } : {}),
   }
-
-  const newId = `session-${randomUUID()}`
   const title = await titleOf(ctx, id)
   const placement = await placementOf(ctx, id)
 
@@ -519,15 +548,14 @@ async function applyRewind(ctx, args) {
     })
   }
 
-  const agents = requireService(ctx, 'agents')
   let child
   let snapshot = null
   try {
-    child = await agents.create({
+    child = await createSeededChild(ctx, {
       sessionId: newId,
+      header,
       seed: seedPlan.seed,
       inheritedEventCount: seedPlan.inheritedEventCount,
-      meta,
       agentOptions: options,
       setup,
     })

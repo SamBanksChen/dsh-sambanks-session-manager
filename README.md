@@ -4,7 +4,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 
 一套日志内核、一套读模型、一层能力，同时供 agent 工具与图形界面使用。架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，回溯语义见 [docs/REWIND.md](./docs/REWIND.md)，幽灵会话见 [docs/GHOST.md](./docs/GHOST.md)，历史图片省略见 [docs/IMAGES.md](./docs/IMAGES.md)。
 
-当前版本 `1.7.1`。以 [MIT 协议](./LICENSE) 开源。
+当前版本 `1.7.4`。以 [MIT 协议](./LICENSE) 开源。
 
 ## 功能
 
@@ -31,7 +31,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 - 导入：选中若干 `.jsonl.zstd` 文件，指定目标工作区，可选覆盖同 id（直接替换，不备份）；目录导入会还原成会话树文件夹。没有「一口气导入整个 SessionsExport」的入口。导入时把当前上下文里的历史图片全部改用 DSH 原生 `image/offload` 省略（末尾追加一条标记，旧事件不改），详见 [docs/IMAGES.md](./docs/IMAGES.md)。
 - 官网包导入：选择 `deepseek_data-*.zip`，扫描后勾选对话导入（一律新 id，不覆盖）。
 - 同步（右侧栏文件夹/会话右键「同步…」）：只读写 `SessionsExport/<树文件夹...>/` 下的同步包，一个会话一个 `<标题>-<id8>.jsonl.zstd`。按包内会话 id 配对，**单项状态看内容不看文件时间**：会话日志只追加，包内容是本地前缀 → 本机较新；本地内容是包前缀 → 包较新；内容一致 → 一致；互不为前缀 → 「两侧都改过」。导回与写包都会消除历史图片：导回在本地追加原生省略标记（本地随即成为本地较新，写包一次后一致）；写包前若本地还有未省略的图片，先给本地打标再写包，包与本地一致。已一致的旧原始日志不会被计划阶段改写，需要时用 `session_offload-images` 显式修复。
-- **自动判断只定默认行为**：一次同步只给一个整体默认方向（写包 / 导回），不出现「混合」。判定顺序：先看两边都有且不一致的项（本机较新 / 包较新 / 两侧都改过），取其中修改时间最晚的一侧；没有这类项（或它们全部一致）时，看只有一边有的项（仅本地 / 仅包），同样取修改时间更晚的一侧；时间相同或读不到时间固定写包；完全没有待同步项时为 `none`。这个方向只是默认值，可用 `direction` 参数显式指定，也可在面板里逐项改。
+- **自动判断只定默认行为**：一次同步只给一个整体默认方向（写包 / 导回），不出现「混合」。比较前先去掉尾部 `session/end-seed` 恢复标记（DSH 打开/恢复会话时会追加，不代表内容变化）；判定顺序：先看两边都有且不一致的项（本机较新 / 包较新 / 两侧都改过），取其中最后真实内容事件时间最晚的一侧；没有这类项（或它们全部一致）时，看只有一边有的项（仅本地 / 仅包），同样取更晚的一侧；时间相同或读不到时间固定写包；完全没有待同步项时为 `none`。方向与面板时间都只用真实内容事件时间，不用文件 mtime。这个方向只是默认值，可用 `direction` 参数显式指定，也可在面板里逐项改。
 - **每项默认动作服从整体方向**：写包方向下未一致项默认写包、仅包默认删包（当本地已删的过期包处理）；导回方向下未一致项默认导回、仅本地默认不动。**单个会话/包与整体方向不符时只能由用户决定**——自动判断不会替它反向；反向只能来自用户的逐项覆盖（`overrides`）或显式指定的方向。
 - 面板把每张卡片整块涂成方向色（蓝=写包、青=导回；删包只有按钮是红的），点一行就在两个方向间切换；动作列固定不随默认方向重排：第一列写包（仅包项为删包，删除是写包的一种特定形式），第二列导回；顶部「全部」的两个按钮位于行内两列正上方（全部写包 / 全部导回）。导回没有「删本地」的对应动作，因为同步机制删除本地会话不安全。反向只发生在两侧都有同 id 的项上（写包 ↔ 导回、删包 ↔ 导回）；仅本地没有包，「导回」按钮照常可选（只为和其他行对齐），但选了就是不执行——这一项等于不动，也不会删本地。与整体方向不符的项，执行前要再点一次确认。同步不会单独删掉本地会话。
 - 子智能体会话不单独决策：父会话定了方向，子会话跟着走；父会话「一致」时才逐条列出自己的方向；子会话的反向同样只能由用户决定。
@@ -54,7 +54,7 @@ DSH（DeepSeek Harness）的会话管理插件：接管左侧栏工作区树、�
 ```pwsh
 # 在工作区根目录
 plugin_manager → install_bundle
-# target: <工作区>\modules\dsh-sambanks-session-manager-1.7.1.tgz
+# target: <工作区>\modules\dsh-sambanks-session-manager-1.7.4.tgz
 ```
 
 从源码安装（克隆本仓库后）：
@@ -113,8 +113,18 @@ pnpm pack                  # 产出 dsh-sambanks-session-manager-<版本>.tgz
 $node = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 
 & $node build.mjs     # 构建浏览器半 → client/client.js
-& $node --test        # 61 项（含同步方向前缀判定/默认方向、历史图片原生省略及回溯保活、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
+& $node --test        # 70 项（含同步方向前缀判定/默认方向/恢复标记、工作区主目录新旧形态解析、回溯执行新旧建会话路径、历史图片原生省略及回溯保活、删包、子会话跟随、删会话后同步包保留、幽灵登记改写）
 ```
+
+单元测试用的是手写假宿主，假宿主必须对齐当前安装的 DSH。**DSH 升级后先跑宿主契约核对**（只读，必须用能读 app.asar 的 Electron-as-Node，普通 `node` 跑不了）：
+
+```pwsh
+$env:ELECTRON_RUN_AS_NODE = '1'
+& '<DSH 安装目录>\DeepSeek Harness.exe' scripts/host-contract.cjs   # 常见：$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe
+Remove-Item Env:ELECTRON_RUN_AS_NODE
+```
+
+`scripts/host-contract.cjs` 直接核对当前 app.asar 里 DSH 的源码与编译产物：`Workspace` 无 `path` / 有 `defaultEnvironmentId`、`EnvironmentStore.mainDirectory`、`agents.create` 只建空会话且带 seed 必须走 `sessionData.create` → `agents.createFromData`、以及插件调用的 `WorkspaceRegistry` / `SessionDataService` / `JsonlSessionPersistence` 方法仍在；并用本机 3 份真实日志生成的 rewind seed 过 DSH 自带 `checkSessionLog`。契约核对失败时先改假宿主与代码，再谈 `node --test` 的结果。
 
 改客户端后必须重新构建，不要直接改 `client/client.js`。
 
@@ -139,8 +149,10 @@ test/                     日志格式兼容探查 + 真实日志回归 + 数据
 
 - 不做会话搜索。本模块接管左侧栏时把 DSH 原生的搜索框一起遮蔽了，而原生搜索本身较弱；把它塞回会话树只会让树的功能越来越杂。要搜会话请另装专门的搜索插件。
 - 不做置顶/收藏（交给会话树）、跨工作区移动会话、完整家族版本树。
-- 同步只做「按会话 id / 包」的镜像：单项状态由事件前缀判定（追加关系），不靠 mtime；整体默认方向先看两边都有且不一致的项、再看单边项，按最新修改时间取一侧（同分写包，无待同步项为 `none`）。默认动作服从整体方向；单个会话/包与方向不符只能由用户逐项改或用 `direction` 指定。
+- 同步只做「按会话 id / 包」的镜像：单项状态由事件前缀判定（追加关系），比较前去掉尾部 `session/end-seed` 恢复标记，不靠 mtime；整体默认方向先看两边都有且不一致的项、再看单边项，按最新真实内容事件时间取一侧（同分写包，无待同步项为 `none`）。默认动作服从整体方向；单个会话/包与方向不符只能由用户逐项改或用 `direction` 指定。
 - 不 `import` DSH 包、不猴补宿主服务；所有能力经 `ctx` 注入。
+- 工作区主目录兼容 DSH 0.4 前后的两种 `Workspace` 形态：旧宿主读 `workspace.path`，DSH 0.4 起改读 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`（`src/kernel/paths.js` 的 `workspacePathOf`）；同步、总览、导入、官网包导入共用这一处解析。
+- 回溯的新 id 路径兼容 DSH 0.4 前后的建会话方式：DSH 0.4 起 `agents.create()` 只允许建空会话，带种子的 fork / 活会话 replace 改走 `sessionData.create(header, { seed, inheritedEventCount })` → `agents.createFromData(data, { agentOptions, setup })`；旧宿主没有 `sessionData` 服务时退回 `agents.create({ seed, ... })`。
 - 历史图片只做「省略」不做「补回」：省略永久生效，原始图片事件仍保留；需要真实图片继续作为上下文时不要标记该会话。
 - 回溯不能同 id 重建**活**会话，所以活会话的不可逆回溯一律用新 id 顶替（其 agent 注册项会保留到 DSH 重启或插件重载）；冷会话走同 id 原地截断。
 - 回溯只编辑纯文本，带附件的消息强制走分叉；上下文预算检查、同家族运行中轮次扫描尚未实现。

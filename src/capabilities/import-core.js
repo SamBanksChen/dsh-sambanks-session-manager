@@ -35,7 +35,7 @@ import {
   writeStore,
 } from '../domain/tree.js'
 import { recordTransaction } from '../domain/journal.js'
-import { samePath } from '../kernel/paths.js'
+import { samePath, workspacePathOf } from '../kernel/paths.js'
 import { deleteSession } from './delete.js'
 
 /** 导出文件后缀（`.jsonl` / `.jsonl.zstd` / `.jsonl.zst`）。 */
@@ -85,7 +85,7 @@ export async function workspaceOf(ctx, path) {
     // 退回列表比对。
   }
   if (typeof registry.list !== 'function') return null
-  return (registry.list() || []).find((workspace) => samePath(workspace.path, path)) || null
+  return (registry.list() || []).find((workspace) => samePath(workspacePathOf(registry, workspace), path)) || null
 }
 
 /**

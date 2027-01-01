@@ -2,6 +2,8 @@
  * 同步测试：包命名、按事件前缀判方向（本地较新 / 包较新 / 冲突）、
  * 需人决定的动作（仅包）、执行（写包 / 导回 / 删包）与子会话跟随。
  * 用假服务 + 临时目录，不碰真实会话与 profile。
+ *
+ * fakeContext 是手写假宿主：DSH 升级后先跑 scripts/host-contract.cjs 对齐当前宿主，再跑本文件。
  */
 
 import test from 'node:test'
@@ -50,13 +52,21 @@ const h3 = {
   delegationDepth: 0,
 }
 
-function event(seq, type, data) {
-  return { seq, type, data, time: 1764800000000 + seq }
+function event(seq, type, data, time = 1764800000000 + seq) {
+  return { seq, type, data, time }
 }
 
 /** 假上下文：会话表、日志文件位置、工作区树。 */
-function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1sub, h2] }) {
+function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1sub, h2], legacyWorkspace = false }) {
   const headers = headerList.map((header) => ({ ...header, cwd: workspacePath }))
+  // DSH 0.4 起 Workspace 不再带 path：主目录挂在默认 environment 上。
+  const workspaceRecord = {
+    id: 'ws-1',
+    ...(legacyWorkspace ? { path: workspacePath } : { defaultEnvironmentId: 'env-1' }),
+    sessionIds: headers.map((header) => header.id),
+    attachSession: async () => {},
+    detachSession: async () => {},
+  }
   const services = {
     sessionPersistence: {
       stat: async (id) => (logs.has(id) ? { location: { path: logs.get(id) }, header: headers.find((item) => item.id === id) } : undefined),
@@ -109,15 +119,17 @@ function fakeContext({ root, workspacePath, logs, created, headerList = [h1, h1s
       listSessions: async () => headers.map((header) => ({ header, live: false, persisted: true })),
     },
     workspaceRegistry: {
-      list: () => [
-        {
-          id: 'ws-1',
-          path: workspacePath,
-          sessionIds: headers.map((header) => header.id),
-          attachSession: async () => {},
-          detachSession: async () => {},
-        },
-      ],
+      list: () => [workspaceRecord],
+      ...(legacyWorkspace
+        ? {}
+        : {
+            environments: {
+              mainDirectory: (id) => {
+                if (id !== 'env-1') throw new Error(`找不到 environment ${id}`)
+                return workspacePath
+              },
+            },
+          }),
       unarchiveSession: async () => {},
       unpinSession: async () => {},
     },
@@ -148,7 +160,7 @@ async function writePackage(file, header, events) {
   await writeFile(file, encodeLog({ ...header, cwd: undefined }, events))
 }
 
-async function makeScene(prefix, { local = [], packages = [], tree = true } = {}) {
+async function makeScene(prefix, { local = [], packages = [], tree = true, legacyWorkspace = false } = {}) {
   const base = join(process.cwd(), '.build', 'tmp')
   await mkdir(base, { recursive: true })
   const home = await mkdtemp(join(base, `${prefix}-home-`))
@@ -189,7 +201,7 @@ async function makeScene(prefix, { local = [], packages = [], tree = true } = {}
       },
     })
   }
-  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList })
+  const ctx = fakeContext({ root: home, workspacePath, logs, created, headerList, legacyWorkspace })
   const registry = createRegistry()
   for (const capability of syncCapabilities()) registry.register(capability)
   return { home, workspacePath, exportRoot, logs, created, ctx, registry }
@@ -204,6 +216,34 @@ test('同步包命名：标题 + id8，空标题回退 id8 / 子会话', () => {
     syncFileName('同名', 'session-aaaaaaaa1111'),
     syncFileName('同名', 'session-bbbbbbbb2222'),
   )
+})
+
+test('工作区解析：DSH 0.4 的 Workspace 没有 path，经 environments.mainDirectory 取主目录后同步正常', async () => {
+  const scene = await makeScene('sync-dsh04-workspace', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'local' })] }],
+    packages: [],
+  })
+  assert.equal(scene.ctx.get('workspaceRegistry').list()[0].path, undefined, '新形态没有 path 字段')
+  const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
+  assert.equal(plan.scope.workspacePath, scene.workspacePath)
+  assert.equal(plan.scope.dir, join(scene.workspacePath, 'SessionsExport', 'A'))
+  assert.equal(plan.entries.find((entry) => entry.sessionId === h2.id).status, 'local-only')
+  const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, args)
+  assert.equal(result.failures.length, 0, JSON.stringify(result.failures))
+  assert.equal(result.exported.length, 1)
+  assert.ok(result.exported[0].file.startsWith(join(scene.workspacePath, 'SessionsExport')))
+})
+
+test('工作区解析：旧宿主 Workspace 自带 path 时同步仍可用', async () => {
+  const scene = await makeScene('sync-legacy-workspace', {
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'local' })] }],
+    packages: [],
+    legacyWorkspace: true,
+  })
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, { workspaceId: 'ws-1', nodeId: 'folder-a' })
+  assert.equal(plan.scope.workspacePath, scene.workspacePath)
+  assert.equal(plan.entries.find((entry) => entry.sessionId === h2.id).status, 'local-only')
 })
 
 test('同步计划：事件前缀判方向（本地较新 / 包较新 / 仅本地 / 仅包）', async () => {
@@ -432,34 +472,48 @@ test('删除会话默认不连坐同步包（备份留在 SessionsExport/）', a
   )
 })
 
-test('同步计划：默认方向只有一个，混合证据按最新修改时间取舍', async () => {
+test('同步计划：默认方向只有一个，混合证据按最新真实内容时间取舍', async () => {
   const T = 1764800100000
   const scene = await makeScene('sync-default-direction', {
     local: [
-      { header: h1, events: [event(0, 'user/message', { text: 'a' }), event(1, 'assistant/message', { text: 'b' })] },
-      { header: h2, events: [event(0, 'user/message', { text: 'x' })] },
+      {
+        header: h1,
+        events: [
+          event(0, 'user/message', { text: 'a' }, T),
+          event(1, 'assistant/message', { text: 'b' }, T + 1000),
+        ],
+      },
+      { header: h2, events: [event(0, 'user/message', { text: 'x' }, T)] },
     ],
     packages: [
-      { header: h1, events: [event(0, 'user/message', { text: 'a' })] },
-      { header: h2, events: [event(0, 'user/message', { text: 'x' }), event(1, 'assistant/message', { text: 'y' })] },
+      { header: h1, events: [event(0, 'user/message', { text: 'a' }, T)] },
+      {
+        header: h2,
+        events: [
+          event(0, 'user/message', { text: 'x' }, T),
+          event(1, 'assistant/message', { text: 'y' }, T + 5000),
+        ],
+      },
     ],
   })
   const pkg1 = join(scene.exportRoot, 'A', syncFileName('', h1.id))
   const pkg2 = join(scene.exportRoot, 'A', syncFileName('', h2.id))
   const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
 
-  // 本机 h1 较新、包 h2 较新：两边都有更新时取修改时间更晚的一侧（包 h2 更晚 → 导回）。
-  await setTime(scene.logs.get(h1.id), T + 1000)
+  // 文件 mtime 故意设成与内容时间相反：本机 h1 文件最新，但它的真实内容时间比包 h2 早。
+  await setTime(scene.logs.get(h1.id), T + 9000)
   await setTime(pkg1, T)
-  await setTime(scene.logs.get(h2.id), T)
-  await setTime(pkg2, T + 5000)
+  await setTime(scene.logs.get(h2.id), T + 3000)
+  await setTime(pkg2, T + 4000)
   const importPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
-  assert.equal(importPlan.summary.direction, 'import')
+  assert.equal(importPlan.summary.direction, 'import', '方向看真实内容时间，不看文件 mtime')
   const h1Import = importPlan.entries.find((item) => item.sessionId === h1.id)
   const h2Import = importPlan.entries.find((item) => item.sessionId === h2.id)
   assert.equal(h1Import.status, 'local-newer')
+  assert.equal(h1Import.local.contentTimeMs, T + 1000)
   assert.equal(h1Import.action, 'import', '默认动作跟整体方向走，不因本机较新而单独写包')
   assert.equal(h2Import.status, 'package-newer')
+  assert.equal(h2Import.package.contentTimeMs, T + 5000)
   assert.equal(h2Import.action, 'import')
 
   // 指定整体方向 → 覆盖自动判断的默认方向。
@@ -469,24 +523,29 @@ test('同步计划：默认方向只有一个，混合证据按最新修改时�
   assert.equal(forced.entries.find((item) => item.sessionId === h1.id).action, 'export')
   assert.equal(forced.entries.find((item) => item.sessionId === h2.id).action, 'export')
 
-  // 本机 h1 的修改时间比包 h2 更晚 → 默认方向回到写包。
-  await setTime(scene.logs.get(h1.id), T + 9000)
+  // 本机 h1 真的追加了更晚的内容事件 → 默认方向回到写包。
+  await writeLog(scene.home, h1, [
+    event(0, 'user/message', { text: 'a' }, T),
+    event(1, 'assistant/message', { text: 'b' }, T + 1000),
+    event(2, 'user/message', { text: 'c' }, T + 9000),
+  ])
   const exportPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
   assert.equal(exportPlan.summary.direction, 'export')
   assert.equal(exportPlan.entries.find((item) => item.sessionId === h2.id).action, 'export')
 })
 
-test('同步计划：只有单边项时按最新修改时间定方向；同分固定写包', async () => {
+test('同步计划：只有单边项时按最新真实内容时间定方向；同分固定写包', async () => {
   const T = 1764800100000
   const scene = await makeScene('sync-one-sided-direction', {
-    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' })] }],
-    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' })] }],
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' }, T)] }],
+    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' }, T + 5000)] }],
   })
   const pkg3 = join(scene.exportRoot, 'A', syncFileName('', h3.id))
   const args = { workspaceId: 'ws-1', nodeId: 'folder-a' }
 
-  await setTime(scene.logs.get(h2.id), T)
-  await setTime(pkg3, T + 5000)
+  // 同样把文件 mtime 设成相反的：方向必须按内容事件时间走。
+  await setTime(scene.logs.get(h2.id), T + 9000)
+  await setTime(pkg3, T)
   const importPlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
   assert.equal(importPlan.summary.direction, 'import')
   const localOnly = importPlan.entries.find((item) => item.sessionId === h2.id)
@@ -494,11 +553,54 @@ test('同步计划：只有单边项时按最新修改时间定方向；同分�
   assert.equal(localOnly.defaultAction, 'skip')
   assert.equal(importPlan.entries.find((item) => item.sessionId === h3.id).action, 'import')
 
-  await setTime(pkg3, T)
+  await writePackage(pkg3, h3, [event(0, 'user/message', { text: 'only package' }, T)])
   const tiePlan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, args)
-  assert.equal(tiePlan.summary.direction, 'export', '修改时间相同固定写包')
+  assert.equal(tiePlan.summary.direction, 'export', '内容时间相同固定写包')
   assert.equal(tiePlan.entries.find((item) => item.sessionId === h2.id).action, 'export')
   assert.equal(tiePlan.entries.find((item) => item.sessionId === h3.id).action, 'drop-package')
+})
+
+test('同步计划：查看会话追加的 session/end-seed 恢复标记不算内容变化，也不改默认方向', async () => {
+  const T = 1764800100000
+  const scene = await makeScene('sync-resume-marker', {
+    local: [
+      {
+        header: h1,
+        events: [
+          event(0, 'user/message', { text: 'a' }, T),
+          event(1, 'assistant/message', { text: 'b' }, T + 1000),
+          event(2, 'session/end-seed', {}, T + 90000),
+        ],
+      },
+      { header: h2, events: [event(0, 'user/message', { text: 'x' }, T)] },
+    ],
+    packages: [
+      {
+        header: h1,
+        events: [
+          event(0, 'user/message', { text: 'a' }, T),
+          event(1, 'assistant/message', { text: 'b' }, T + 1000),
+        ],
+      },
+      {
+        header: h2,
+        events: [
+          event(0, 'user/message', { text: 'x' }, T),
+          event(1, 'assistant/message', { text: 'y' }, T + 5000),
+        ],
+      },
+    ],
+  })
+  await setTime(scene.logs.get(h1.id), T + 90000)
+  const plan = await executeCapability(scene.registry.get('backup.sync-plan'), scene.ctx, {
+    workspaceId: 'ws-1',
+    nodeId: 'folder-a',
+  })
+  const h1Entry = plan.entries.find((item) => item.sessionId === h1.id)
+  assert.equal(h1Entry.status, 'same', '只比包多出恢复标记 → 仍判一致')
+  assert.equal(h1Entry.local.contentTimeMs, T + 1000, '本地时间取最后真实内容事件，不取恢复标记')
+  assert.equal(h1Entry.action, 'skip')
+  assert.equal(plan.summary.direction, 'import', '查看 h1 后仍由 h2 的真实内容变化决定方向')
 })
 
 test('同步计划：全一致时 direction 为 none，不显示待定', async () => {
@@ -514,11 +616,9 @@ test('同步计划：全一致时 direction 为 none，不显示待定', async (
 test('同步执行：导回方向下仅本地默认不动，只导回包侧', async () => {
   const T = 1764800100000
   const scene = await makeScene('sync-import-skip-local', {
-    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' })] }],
-    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' })] }],
+    local: [{ header: h2, events: [event(0, 'user/message', { text: 'only local' }, T)] }],
+    packages: [{ header: h3, events: [event(0, 'user/message', { text: 'only package' }, T + 5000)] }],
   })
-  await setTime(scene.logs.get(h2.id), T)
-  await setTime(join(scene.exportRoot, 'A', syncFileName('', h3.id)), T + 5000)
   const result = await executeCapability(scene.registry.get('backup.sync-apply'), scene.ctx, {
     workspaceId: 'ws-1',
     nodeId: 'folder-a',

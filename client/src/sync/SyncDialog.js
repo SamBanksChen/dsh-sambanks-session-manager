@@ -32,9 +32,15 @@ function shortClock(ms) {
   return text ? text.slice(5) : ''
 }
 
+/** 显示真实内容时间（忽略文件 mtime 与恢复标记）；没有内容时间时退回 mtime。 */
+function contentClock(side) {
+  if (!side) return 0
+  return Number.isFinite(side.contentTimeMs) && side.contentTimeMs > 0 ? side.contentTimeMs : side.mtimeMs
+}
+
 function timeLine(item) {
-  const local = item.local ? shortClock(item.local.mtimeMs) || '内存中' : '无'
-  const pkg = item.package ? shortClock(item.package.mtimeMs) || '—' : '无'
+  const local = item.local ? shortClock(contentClock(item.local)) || '内存中' : '无'
+  const pkg = item.package ? shortClock(contentClock(item.package)) || '—' : '无'
   return `本地 ${local} · 包 ${pkg}`
 }
 
